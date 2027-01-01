@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   const HOME = 'https://www.book18.org';
+  const WORK_ID = /^(?:[1-9]\d{0,12}|chapters\/[^/?#\r\n]{1,250})$/;
   function idValue(id) {
     let s;
     try {
@@ -9,7 +10,7 @@
       throw Park.error('NOT_FOUND', '作品编号无效');
     }
     if (
-      !/^(?:[1-9]\d{0,12}|chapters\/[^/?#\r\n]{1,250})$/.test(s) ||
+      !WORK_ID.test(s) ||
       s.includes('://')
     )
       throw Park.error('NOT_FOUND', '作品编号无效');
@@ -74,7 +75,12 @@
     for (const a of d.querySelectorAll('.list-group-item a[href]')) {
       const u = href(a, base);
       if (!u || !/^\/(?:chapters\/[^?#]+|\d+|article\/\d+)$/.test(u.pathname)) continue;
-      const id = decodeURIComponent(u.pathname.replace(/^\/article\//, '/').slice(1));
+      let id;
+      try {
+        id = idValue(u.pathname.replace(/^\/article\//, '/').slice(1));
+      } catch (_) {
+        continue;
+      }
       if (seen.has(id)) continue;
       seen.add(id);
       out.push({
@@ -112,7 +118,7 @@
     },
     key: 'book18',
     name: '色文网',
-    version: '0.0.11', minAppVersion: '0.9.2',
+    version: '0.0.14', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',
@@ -126,10 +132,10 @@
     defaultFeed: 'recommend',
     feeds: [
       { key: 'recommend', label: '推荐' },
-      { key: 'popular', label: '热门' },
+      { key: 'popular', label: '热门', options: [{key: 'sort', label: '排序', default: 'views', values: [{value: 'views', label: '热门'}, {value: 'hits', label: '最多观看'}, {value: 'likes', label: '点赞数'}]}] },
       { key: 'latest', label: '最新' },
       { key: 'short', label: '短篇' },
-      { key: 'categories', label: '分类', options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}] },
+      { key: 'categories', label: '分类', directory: {option: 'category', mode: 'page'}, options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}] },
     ],
     async filterOptions(req) {
       if (req.scope !== 'feed' || req.feed !== 'categories' || req.filter !== 'category') return [];
@@ -152,12 +158,15 @@
       if (!['recommend', 'popular', 'latest', 'short'].includes(key))
         throw Park.error('CONFIG', '未知列表');
       if (key === 'short') return list(this, req, '/article/index', {});
+      const sort = req.options?.sort || 'views';
+      if (key === 'popular' && !['views', 'hits', 'likes'].includes(sort))
+        throw Park.error('CONFIG', '筛选参数无效');
       return list(this, req, '/', {
         sort:
           key === 'recommend'
             ? 'score'
             : key === 'popular'
-              ? 'views'
+              ? sort
               : 'modified',
       });
     },

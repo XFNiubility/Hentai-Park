@@ -1,3 +1,6 @@
+import { useTavernLeaveCheck } from './tavern-leave.js';
+import { FilePicker } from './file-picker.js';
+import { uuid } from './uuid.js';
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, request } from './api.js';
@@ -43,7 +46,7 @@ function ListField({
     <input value={typed} onChange={(e) => edit(e.target.value)} />
   );
 }
-export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (asset: Row) => void }) {
+export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSaved: (asset: Row) => void; onExit?: () => void }) {
   const source = (asset.data ?? {}) as Row;
   const [draft, setDraft] = useState<Row>(() => JSON.parse(JSON.stringify(source)) as Row);
   const [history, setHistory] = useState<{ revision: string; date: string; data: Row }[]>();
@@ -66,7 +69,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
   const latest = useRef({ draft, portrait });
   latest.current = { draft, portrait };
   const { incognito } = useSharedState();
-  const privateSession = useRef(incognito);
+  const privateSession = useRef(incognito !== false);
   if (incognito) privateSession.current = true;
   const committed = useRef(false);
   useEffect(() => {
@@ -76,7 +79,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       .then((saved) => {
         if (
           live &&
-          !sharedStateStore.getSnapshot().incognito &&
+          sharedStateStore.getSnapshot().incognito === false &&
           saved &&
           latest.current.draft === initial.current &&
           !latest.current.portrait
@@ -97,6 +100,45 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
     if (privateSession.current || committed.current || (draft === initial.current && !portrait)) return;
     void writeDraft(draftKey, { data: draft, portrait }).catch(() => setMessage(t('草稿保存不可用')));
   }, [draftKey, draft, portrait, incognito]);
+  const guard = !!privateSession.current && (draft !== initial.current || !!portrait);
+  useTavernLeaveCheck('editor', () => {
+    if (committed.current) return 'allow';
+    if (saving) return 'block';
+    return guard ? 'confirm' : 'allow';
+  });
+  useEffect(() => {
+    if (!guard) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (committed.current) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [guard]);
+
+  async function exitCreation() {
+    if (!onExit || saving) return;
+    if (draft === initial.current && !portrait) return onExit();
+    if (privateSession.current) {
+      if (await confirmAction(t('丢弃编辑草稿？'))) onExit();
+      return;
+    }
+    setSaving(true);
+    try {
+      await writeDraft(draftKey, { data: draft, portrait });
+      if (await confirmAction({
+        title: t('返回资源列表'),
+        description: t('草稿已保存在此浏览器中。下次新建时可以继续编辑。'),
+        confirmLabel: t('返回资源列表'),
+      })) onExit();
+    } catch {
+      setMessage(t('草稿保存不可用'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function pickPortrait(file: File) {
     if (file.size > 12 * 1024 * 1024) {
       setMessage(t('文件不能超过12MiB。'));
@@ -271,7 +313,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
         format: 'json',
         data: draft,
         version: asset.version,
-        portrait,
+        portrait: portrait ?? (copy ? asset.originalPng : undefined),
       };
       const value = asset.assetId
         ? await api.tavernUpdateAsset(String(asset.assetId), { ...payload, copy })
@@ -326,9 +368,28 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       }
       return next;
     });
+  const EntriesHeading = onExit ? 'h2' : 'h5';
   return (
-    <section className="detail-secondary tavern-editor">
-      <h4>{asset.kind === 'lorebook' ? t('编辑世界书') : t('编辑角色卡')}</h4>
+    <section className={onExit ? 'tavern-editor tavern-create' : 'detail-secondary tavern-editor'}>
+      {onExit ? (
+        <header className="editor-bar">
+          <button type="button" className="chip" disabled={saving} onClick={() => void exitCreation()}
+            aria-label={t('返回资源列表')} title={t('返回资源列表')}>
+            <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" fill="none" aria-hidden="true">
+              <path d="M20 12H4m7 7-7-7 7-7"/>
+            </svg>
+          </button>
+          <h1>{asset.kind === 'lorebook' ? t('新建世界书') : t('新建角色卡')}</h1>
+          <button className="primary-link" disabled={saving} type="button" onClick={() => void save()}
+            aria-label={saving ? t('正在保存') : t('保存')} title={saving ? t('正在保存') : t('保存')}>
+            <span>{saving ? t('正在保存') : t('保存')}</span>
+            <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" aria-hidden="true">
+              <path d={saving ? 'M5 12h.1M12 12h.1M19 12h.1' : 'm5 12 4 4L19 6'} />
+            </svg>
+          </button>
+          {message && <span role="status">{message}</span>}
+        </header>
+      ) : <h4>{asset.kind === 'lorebook' ? t('编辑世界书') : t('编辑角色卡')}</h4>}
       {recovered && (
         <div className="action-row" role="status">
           {t('已恢复编辑草稿')}
@@ -390,6 +451,9 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
       )}
       <details>
         <summary>{t('AI 创作')}</summary>
+        <p>{t('生成时，创作要求和编辑中的内容会发送给 {host}。', {
+          host: connection ? new URL(connection.endpoint).host : t('你配置的 AI 服务'),
+        })}</p>
         <TavernConnectionEditor
           settings={{ maxTokens: 4096, contextTokens: 32768, temperature: 0.7 }}
           onSelect={setConnection}
@@ -504,38 +568,26 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
           </details>
         )}
       </details>
-      {asset.kind === 'lorebook' && (
-        <label className="form-row">
-          {t('名称')}
-          <input value={String(card.name ?? '')} onChange={(e) => setField('name', e.target.value)} />
-        </label>
-      )}
+      <label className="form-row">
+        {t('名称')}
+        <input value={String(card.name ?? '')} onChange={(e) => setField('name', e.target.value)} />
+      </label>
       {asset.kind !== 'lorebook' ? (
         <>
-          <label className="form-row">
-            {t('头像')} · PNG
-            <input
-              type="file"
-              accept="image/png,.png"
-              disabled={saving}
-              onChange={(e) => {
-                const file = e.currentTarget.files?.[0];
+          <div className="editor-portrait">
+            {(portrait || typeof asset.originalPng === 'string') && (
+              <img width={64} height={64} alt={t('头像')}
+                src={'data:image/png;base64,' + (portrait ?? asset.originalPng)} />
+            )}
+            <FilePicker label={t('头像') + ' · PNG'} accept="image/png,.png" disabled={saving}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
                 if (file) void pickPortrait(file);
-              }}
-            />
-          </label>
-          {(portrait || typeof asset.originalPng === 'string') && (
-            <img
-              width={80}
-              height={80}
-              style={{ objectFit: 'cover' }}
-              alt={t('头像')}
-              src={'data:image/png;base64,' + (portrait ?? asset.originalPng)}
-            />
-          )}
+                event.currentTarget.value = '';
+              }} />
+          </div>
           {(
             [
-              'name',
               'description',
               'personality',
               'scenario',
@@ -547,7 +599,6 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
             <label className="form-row" key={key}>
               {
                 {
-                  name: t('名称'),
                   description: t('描述'),
                   personality: t('性格'),
                   scenario: t('场景'),
@@ -559,7 +610,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
               <textarea
                 value={String(card[key] ?? '')}
                 onChange={(event) => setField(key, event.target.value)}
-                rows={key === 'name' ? 1 : 4}
+                rows={4}
               />
             </label>
           ))}
@@ -584,9 +635,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
           </label>
         </>
       ) : null}
-      <h5>
-        {t('世界书条目')} ({entries.length})
-      </h5>
+      <EntriesHeading>{t('世界书条目')} ({entries.length})</EntriesHeading>
       <button
         className="chip"
         onClick={() =>
@@ -606,25 +655,19 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
               insertion_order: 100,
             };
             if (Array.isArray(book.entries)) book.entries.push(entry);
-            else (book.entries as Row)[crypto.randomUUID()] = entry;
+            else (book.entries as Row)[uuid()] = entry;
             return next;
           })
         }
       >
         {t('新增')}
       </button>
-      <label className="form-row">
-        {t('导入世界书词条')}
-        <input
-          type="file"
-          accept=".json,application/json"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void importEntries(file);
-            e.target.value = '';
-          }}
-        />
-      </label>
+      <FilePicker label={t('导入世界书词条')} accept=".json,application/json" disabled={saving}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          if (file) void importEntries(file);
+          event.currentTarget.value = '';
+        }} />
       {!!entries.length && (
         <details>
           <summary>{t('测试触发')}</summary>
@@ -766,7 +809,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
           </div>
         </div>
       ))}
-      <div className="action-row">
+      {!onExit && <div className="action-row">
         <button className="primary-link" disabled={saving} onClick={() => void save()}>
           {saving ? t('正在保存') : t('保存')}
         </button>
@@ -776,7 +819,7 @@ export function TavernAssetEditor({ asset, onSaved }: { asset: Row; onSaved: (as
           </button>
         )}
         {message ? <span role="status">{message}</span> : null}
-      </div>
+      </div>}
     </section>
   );
 }

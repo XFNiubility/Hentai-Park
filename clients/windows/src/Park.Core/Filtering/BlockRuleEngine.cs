@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Park.Core.Models;
 
@@ -15,6 +16,7 @@ namespace Park.Core.Filtering;
 /// </summary>
 public sealed class BlockRuleEngine
 {
+    public Func<string,string[],bool>? PresetMatch { get; init; }
     private enum Scope { Both, TagOnly, TitleOnly, Namespace }
 
     private sealed record CompiledRule(
@@ -25,9 +27,19 @@ public sealed class BlockRuleEngine
         Regex? TitlePattern);
 
     private readonly List<CompiledRule> _rules = [];
+    private readonly HashSet<string> _works = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _authors = new(StringComparer.Ordinal);
 
-    public BlockRuleEngine(IEnumerable<string> rawRules, bool matchTitles = true)
+    public BlockRuleEngine(IEnumerable<string> rawRules, bool matchTitles = true, JsonObject? works = null, JsonObject? authors = null)
     {
+        if (works is not null) _works.UnionWith(works.Select(entry => entry.Key));
+        if (authors is not null)
+            foreach (var (identity, rule) in authors)
+            {
+                _authors.Add(identity);
+                if (rule is JsonObject record && record["works"] is JsonArray known)
+                    _works.UnionWith(known.OfType<JsonValue>().Where(v => v.TryGetValue<string>(out _)).Select(v => v.GetValue<string>()));
+            }
         foreach (var entry in rawRules)
         {
             var trimmed = entry?.Trim();
@@ -37,22 +49,32 @@ public sealed class BlockRuleEngine
         }
     }
 
-    public int ActiveRuleCount => _rules.Count;
+    public int ActiveRuleCount => _rules.Count + _works.Count + _authors.Count;
+
+    public static IReadOnlyList<string> AuthorsOf(WorkItem item, WorkDetail? detail = null)
+    {
+        var groups = detail?.TagGroups.Where(g => g.Namespace is "artist" or "author" or "group").SelectMany(g => g.Tags.Select(t => t.Name)) ?? [];
+        return item.Authors.Concat([item.Uploader ?? "", item.RawJson["author"] is JsonValue value && value.TryGetValue<string>(out var name) ? name : ""])
+            .Concat(groups).Select(text => text.Trim()).Where(text => text.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private bool BlockedIdentity(WorkItem item, WorkDetail? detail = null) =>
+        _works.Contains(item.Uid) || (_authors.Count > 0 && AuthorsOf(item, detail).Any(name => _authors.Contains(item.Source + ":" + name.ToLowerInvariant())));
 
     public bool IsBlocked(WorkItem item) =>
-        IsBlocked(item.Title, item.Tags.Select(t => (Namespace: (string?)null, Name: t)));
+        BlockedIdentity(item) || IsBlocked(item.Title, item.Tags.Select(t => (Namespace: (string?)null, Name: t)));
 
     public bool IsBlocked(WorkDetail detail) =>
-        IsBlocked(
+        BlockedIdentity(detail.Item, detail) || IsBlocked(
             detail.Item.Title,
             detail.TagGroups.SelectMany(g => g.Tags.Select(t => (Namespace: (string?)g.Namespace, Name: t.Name)))
                 .Concat(detail.Item.Tags.Select(t => (Namespace: (string?)null, Name: t))));
 
     public bool IsBlocked(string title, IEnumerable<(string? Namespace, string Name)> tags)
     {
-        if (_rules.Count == 0) return false;
         var tagList = tags as IReadOnlyList<(string? Namespace, string Name)> ?? tags.ToList();
 
+        if (PresetMatch?.Invoke(title, tagList.Select(t=>string.IsNullOrEmpty(t.Namespace)?t.Name:t.Namespace+":"+t.Name).ToArray()) == true) return true;
         foreach (var rule in _rules)
         {
             if (rule.TitlePattern is not null && !string.IsNullOrEmpty(title) && rule.TitlePattern.IsMatch(title))

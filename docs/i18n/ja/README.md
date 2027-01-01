@@ -7,26 +7,27 @@
 <p align="center">同人誌、成人アニメ、JAV、写真集、動画、小説、ゲームを横断して、お気に入りの続きを楽しめます。</p>
 
 <p align="center">
-  <a href="https://github.com/drdon1234/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/drdon1234/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
+  <a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/twobirdsfly/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
   <img src="https://img.shields.io/badge/18%2B-Adult_content-C96442" alt="18+">
   <img src="https://img.shields.io/badge/Android_7.0%2B-333333" alt="Android 7.0+">
 </p>
 
-<p align="center"><a href="https://github.com/drdon1234/Hentai-Park/releases/latest">ダウンロード</a> · <a href="#screenshots">紹介動画</a> · <a href="#features">機能</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/drdon1234/Hentai-Park/issues">フィードバック</a></p>
+<p align="center"><a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest">ダウンロード</a> · <a href="#screenshots">紹介動画</a> · <a href="#features">機能</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/twobirdsfly/Hentai-Park/issues">フィードバック</a></p>
 
 > **18+** 現地の法律で認められる成人のみ利用できます。コンテンツは第三者サイトから取得し、HentaiPark は配信元のコンテンツをホストしません。
 
 ## ダウンロードと対応環境
 
-**[ダウンロード](https://github.com/drdon1234/Hentai-Park/releases/latest)**
+**普段使いには Android 版と Windows 版がおすすめです。** どちらも画面の配置や操作感を細かく調整してきました。ほかのプラットフォームでは引き続き検証と改善を進めています。
 
-**Android 7.0+**
+- **Android スマートフォン・タブレット**は Android 7.0 以上の APK を使えます。ほとんどの端末には `arm64-v8a` が適しています。タブレットの画面配置や操作方法は検証中です。
+- **Windows** は x64・ARM64 向けにインストーラーとポータブル ZIP を用意しています。
+- **iPhone・iPad** は iOS または iPadOS 15 以上で試せます。IPA はインストール前に署名が必要です。
+- **macOS** 12 以降向けに、Apple シリコンと Intel に対応したユニバーサル ZIP を配布しています。
+- **Linux** Ubuntu 26.04 x86_64 用のプレビュー版 DEB をダウンロードするか、[ローカルでビルドしてインストール](../../linux/DEVELOPMENT.md)できます。
+- **Web** 版は個人用に[セルフホスト](../../../clients/web/DEPLOYMENT.md)できます。リモートアクセスにはインスタンスの認証情報が必要です。HTTPS を推奨しますが、信頼できるプライベートネットワークでは HTTP で直接接続できます。各クライアント間の自動同期はありません。
 
-[対応環境とインストール](../../PLATFORMS.md)
-
-デスクトップやモバイルのブラウザーから使える [Web のセルフホスト（Beta）](../../../clients/web/DEPLOYMENT.md)も利用できます。Web は Beta 段階で、使い勝手を引き続き改善しています。各インスタンスは1人用で、リモートアクセスには HTTPS とアクセス用の認証情報が必要です。Web と Android のデータは独立しており、相互の同期やバックアップの取り込みには対応していません。
-
-iOS 15 以降に対応しています。IPA のインストールには署名が必要です。[プラットフォームの違い](../../PLATFORMS.md#ios)をご確認ください。
+[対応環境とインストール](PLATFORMS.md)
 
 <a id="screenshots"></a>
 
@@ -63,11 +64,19 @@ https://github.com/user-attachments/assets/d648927a-e4d6-48e8-b8c0-b77349ffd607
 
 [対応サイト一覧・ランキング・画像検索サービスを見る](SITES.md)
 
+## おすすめのサードパーティ製プラグインリポジトリ
+
+> **免責事項**：以下に掲載するサードパーティ製プラグインリポジトリは、各作者が独自に公開・保守しているものであり、HentaiPark とは無関係です。ここでの紹介は参考情報であり、HentaiPark が内容やコードを監査・保証・推奨するものではありません。サードパーティ製プラグインの安全性、適法性、可用性、および利用に伴うリスクについて、HentaiPark は一切の責任を負いません。インストールや更新の前に、配布元と安全性をご自身で確認・判断してください。
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
+
 <a id="faq"></a>
 
 ## 制限と FAQ
 
-酒場には自分の OpenAI 互換 AI サービスが必要です。メッセージ、キャラクター設定、ユーザーペルソナと一致した世界設定をサービスへ送信し、料金が発生する場合があります。対応ルールと読み込み・書き出しは[サイトとサービス](SITES.md)をご覧ください。保存済みリソースと会話は暗号化されない書庫バックアップに含まれ、AI 設定とキーは含まれません。
+酒場では、メッセージ、会話履歴、キャラクター設定、ペルソナ、条件に一致した世界設定集の項目を指定の AI サービスに送信します。料金が発生する場合があります。シークレットモードの会話は自動保存されませんが、返信の生成時にはこれらの情報が送信されます。[酒場と世界設定集](SITES.md)
+
+オンライン検索候補は初期設定でオフです。有効にすると、検索の確定前に入力内容がサイトへ送信される場合があります。シークレットモードではオンライン検索候補を無効にし、購読、書庫、更新の自動チェックを一時停止します。
 
 閲覧、再生、コメント、購読、ダウンロードの対応はサイトごとに異なります。アプリ内の表示を確認してください。サイト更新にはアプリの更新が必要な場合があります。
 
@@ -75,7 +84,7 @@ https://github.com/user-attachments/assets/d648927a-e4d6-48e8-b8c0-b77349ffd607
 
 **サイトやコンテンツにアクセスできない場合は？**
 
-接続を確認し、案内に従ってログイン、年齢確認、サイト認証を行ってください。地域によって VPN やプロキシが必要です。内容と利用権限は配信元が管理します。 対応する誕生日確認は、端末内で成人確認済みの場合に限り固定日付 1999-12-31 を使用し、実際の誕生日は読み取りません。
+接続を確認し、案内に従ってログイン、年齢確認、サイト認証を行ってください。地域によって VPN やプロキシが必要です。内容と利用権限は配信元が管理します。
 
 **コメントや弾幕を送信できますか？**
 
@@ -83,24 +92,40 @@ https://github.com/user-attachments/assets/d648927a-e4d6-48e8-b8c0-b77349ffd607
 
 **お気に入りと進捗を保存するには？**
 
-「その他 → バックアップ」で .parkbak を保存・復元します。復元はデータを統合し、ダウンロード済みファイルは含みません。Cookie などのサイトのログイン・確認状態は任意で保存でき、別の端末でも利用できます。有効期限切れや端末に紐づくセッションは再確認が必要な場合があります。バックアップは暗号化されません。安全に保管してください。 オンラインゲームのセーブデータは .parkbak に含まれません。ゲーム内の個別入出力は localStorage のみで、IndexedDB は含まれず、出力ファイルは暗号化されません。
+「その他 → バックアップ」で .parkbak を保存・復元します。復元はデータを統合し、ダウンロード済みファイルは含みません。Cookie などのサイトのログイン・確認状態は任意で保存でき、別の端末でも利用できます。有効期限切れや端末に紐づくセッションは再確認が必要な場合があります。サイトのアカウントや Cookie を含むバックアップには暗号化が必要です。
+
+手動バックアップは標準でパスワードにより暗号化されます。認証情報を含まない場合に限り、暗号化しない形式も選べますが、キャラクターや会話が含まれる場合があります。自動バックアップには端末の鍵を使います。更新しても古い平文ファイルは暗号化されないため、安全に保管してください。
+
+Web 版では、モデルの接続設定とパラメーターが標準でバックアップされます。API キーを書き出すには、明示的に選択し、暗号化する必要があります。ネイティブ版の書庫バックアップにはモデルのキーは含まれません。
+
+オンラインゲームのセーブデータは .parkbak に含まれません。ゲーム内の個別入出力は localStorage のみで、IndexedDB は含まれず、出力ファイルは暗号化されません。
 
 **問題を報告するには？**
 
 Issues にバージョン、サイト、再現手順を記載してください。アカウント、Cookie、Token、バックアップ、署名付き URL 全体は公開しないでください。
 
+**このリポジトリでは、プラグインの追加や削除を求める Issue や PR の作成はなるべくお控えください。** プラグインを追加・削除する PR はマージ前の必須チェックに通りません。既存のプラグインの不具合報告や修正は歓迎します。
+
 [ログガイド](DIAGNOSTICS.md)
 
 ## Star History
 
-<a href="https://www.star-history.com/#drdon1234/Hentai-Park&amp;Date">
+<a href="https://www.star-history.com/#twobirdsfly/Hentai-Park&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date&amp;theme=dark">
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
-    <img alt="日付ごとの Star 数" src="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
+    <img alt="日付ごとの Star 数" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
 
+## ちょっと余談
+
+もともとは、探しものを見つけるのが面倒だと友達がこぼしたのがきっかけです。その友達のためにちょっとしたおもちゃを作ろうと思っただけでしたが、こんなに多くの人に興味を持ってもらえるとは思いませんでした。
+
+Android 版は実は2週間ほどでほぼできていました。その後ほかのプラットフォームにも対応するつもりでしたが、Claude にはアカウントを停止され、Gemini にはしょっちゅう認証を求められ、GPT はいつ急に話が通じなくなるかもわからず、更新のペースがだいぶ落ちました。
+
+不具合を見つけたら [Issue](https://github.com/twobirdsfly/Hentai-Park/issues) で教えてください。プロジェクトを改善する [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) も歓迎です。
+
 ---
 
-[AGPL-3.0 · ライセンス](../../../LICENSE) · [第三者表記](../../licenses/README.md) · [対応環境](../../PLATFORMS.md)
+[AGPL-3.0 · ライセンス](../../../LICENSE) · [第三者表記](../../licenses/README.md) · [対応環境](PLATFORMS.md)

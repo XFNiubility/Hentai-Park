@@ -2,17 +2,72 @@ import { readFile } from 'node:fs/promises';
 import { resolve, relative, isAbsolute } from 'node:path';
 import { permissionChanges, type SourceHost } from '@hentai-park/source-host';
 import type { BrowserWorker } from '@hentai-park/browser-worker';
-import type { PluginManifest } from '@hentai-park/source-contract';
+import { compareVersions, type PluginManifest } from '@hentai-park/source-contract';
 type Row = Record<string, unknown>;
 export interface SourcePackage { source: string; version: string; sha256: string; file: string; manifest: PluginManifest; }
 const fail = (code: string, statusCode = 400) => Object.assign(new Error(code), { code,statusCode,publicError:true,causeCategory:'source',retryable:false });
 export class SourceOperations {
   private readonly active = new Map<string, Promise<Row>>();
   private readonly filterCache = new Map<string, { expires:number;items:Array<{value:string|number|boolean;label:string;color?:string}> }>();
-  constructor(readonly host: SourceHost, readonly browser: BrowserWorker, readonly packages: SourcePackage[], private readonly packageDirectory: string) {for(const item of packages){const installed=host.registry.get(item.source);if(installed?.sha256===item.sha256)installed.manifest=structuredClone(item.manifest);}}
-  available() { const values=this.packages.map((value,defaultOrder)=>{const installed=this.host.registry.get(value.source);return {source:value.source,defaultOrder,manifest:installed?.manifest??value.manifest,installed:Boolean(installed),enabled:installed?.enabled??false,version:installed?.version,availableVersion:value.version,candidate:{manifest:value.manifest,version:value.version,sha256:value.sha256,permissions:permissionChanges(installed?.manifest,value.manifest)}};});for(const installed of this.host.registry.list())if(!values.some(value=>value.source===installed.source))values.push({source:installed.source,defaultOrder:Number.MAX_SAFE_INTEGER,manifest:installed.manifest,installed:true,enabled:installed.enabled,version:installed.version,availableVersion:installed.version,candidate:{manifest:installed.manifest,version:installed.version,sha256:installed.sha256??'',permissions:permissionChanges(installed.manifest,installed.manifest)}});return values; }
-  settings(source:string){return this.host.getSettings(source);}
-  async updateSettings(source:string,body:Row){if(Object.keys(body).some(key=>!['settings','version','requestKey'].includes(key))||!body.settings||typeof body.settings!=='object'||Array.isArray(body.settings)||!Number.isSafeInteger(body.version))throw fail('BAD_REQUEST');const current=await this.host.getSettings(source);if(this.host.registry.get(source)?.manifest.account?.managedAccount===true&&(body.settings as Row).managedAccount!==current.settings.managedAccount)throw fail('CONFIRM_REQUIRED',409);return this.host.updateSettings(source,body.settings as Row,body.version as number);}
+  constructor(readonly host: SourceHost, readonly browser: BrowserWorker, readonly packages: SourcePackage[], private readonly packageDirectory: string) {
+    for (const item of packages) {
+      const installed = host.registry.get(item.source);
+      if (installed?.sha256 === item.sha256) installed.manifest = structuredClone(item.manifest);
+    }
+    // 当前运行时给每个插件声明同样的网络选项。已有个人插件也从本版目录取得这些声明。
+    const networkKeys = new Set(['siteUserAgent', 'siteRequestHeaders', 'siteCookieImport']);
+    const common = packages[0]?.manifest.settings?.filter(option => networkKeys.has(option.key)) ?? [];
+    for (const record of host.registry.list()) {
+      if (common.length && !record.manifest.settings?.some(option => option.key === 'siteCookieImport')) {
+        record.manifest.settings = [...(record.manifest.settings ?? []).filter(option => !networkKeys.has(option.key)), ...structuredClone(common)];
+      }
+    }
+  }
+  // Run only at startup. User rollbacks stay pinned until an explicit install.
+  async upgradeBundled(onFailure: (source: string, code: string) => void) {
+    let updated = 0;
+    for (const candidate of this.packages) {
+      const { source, version, manifest, sha256 } = candidate;
+      const installed = this.host.registry.get(source);
+      if (!installed || installed.origin || compareVersions(version, installed.version) <= 0) continue;
+      const previous = this.host.registry.previous(source);
+      if (previous && compareVersions(previous.version, installed.version) > 0) continue;
+      if (permissionChanges(installed.manifest, manifest).added.length) continue;
+      try {
+        await this.execute(source, 'update', {
+          action: 'update', expectedVersion: version, expectedSha256: sha256,
+          expectedCurrentVersion: installed.version, expectedCurrentSha256: installed.sha256,
+        });
+        updated++;
+      } catch (error) {
+        // A bad package should not suppress other updates. Storage failures must stop startup.
+        if (!['BLOCKED','CONFIG','CONFLICT','INCOMPATIBLE','INVALID_MANIFEST','PARSE','TIMEOUT'].includes(String((error as {code?:string}).code))) throw error;
+        onFailure(source, (error as {code: string}).code);
+      }
+    }
+    return updated;
+  }
+  available() { const values=this.packages.map((value,defaultOrder)=>{const installed=this.host.registry.get(value.source);return {source:value.source,custom:false,bundledUpdate:!!installed&&!installed.origin&&compareVersions(value.version,installed.version)>0,installedSha256:installed?.sha256,defaultOrder,manifest:installed?.manifest??value.manifest,installed:Boolean(installed),enabled:installed?.enabled??false,version:installed?.version,rollbackVersion:this.host.registry.previous(value.source)?.version,availableVersion:value.version,candidate:{manifest:value.manifest,version:value.version,sha256:value.sha256,permissions:permissionChanges(installed?.manifest,value.manifest)}};});for(const installed of this.host.registry.list())if(!values.some(value=>value.source===installed.source))values.push({source:installed.source,custom:true,bundledUpdate:false,installedSha256:installed.sha256,defaultOrder:Number.MAX_SAFE_INTEGER,manifest:installed.manifest,installed:true,enabled:installed.enabled,version:installed.version,rollbackVersion:this.host.registry.previous(installed.source)?.version,availableVersion:installed.version,candidate:{manifest:installed.manifest,version:installed.version,sha256:installed.sha256??'',permissions:permissionChanges(installed.manifest,installed.manifest)}});return values; }
+  private visibleSettings(result: Awaited<ReturnType<SourceHost['getSettings']>>) {
+    const { siteRequestHeaders, ...settings } = result.settings;
+    return { ...result, settings, hasRequestHeaders: Boolean(siteRequestHeaders) };
+  }
+  async settings(source: string) {
+    return this.visibleSettings(await this.host.getSettings(source));
+  }
+  async updateSettings(source: string, body: Row) {
+    if (Object.keys(body).some(key => !['settings', 'version', 'requestKey'].includes(key)) ||
+        !body.settings || typeof body.settings !== 'object' || Array.isArray(body.settings) ||
+        !Number.isSafeInteger(body.version)) throw fail('BAD_REQUEST');
+    const current = await this.host.getSettings(source);
+    const settings = { ...(body.settings as Row) };
+    if (this.host.registry.get(source)?.manifest.account?.managedAccount === true &&
+        settings.managedAccount !== current.settings.managedAccount) throw fail('CONFIRM_REQUIRED', 409);
+    if (!('siteRequestHeaders' in settings) && current.settings.siteRequestHeaders !== undefined) {
+      settings.siteRequestHeaders = current.settings.siteRequestHeaders;
+    }
+    return this.visibleSettings(await this.host.updateSettings(source, settings, body.version as number));
+  }
   async accountStatus(source:string,signal?:AbortSignal){return {account:await this.host.account(source,'status',{}, {signal})};}
   async filterOptions(source:string,body:Row,signal?:AbortSignal){
     const record=this.host.registry.get(source);if(!record?.enabled)throw fail('CONFIG',409);
@@ -23,32 +78,43 @@ export class SourceOperations {
     const items=raw.map(value=>{if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['value','label','color'].includes(key))||!(typeof value.value==='string'&&value.value.length<=512&&!/[\u0000-\u001f\u007f]/.test(value.value)||typeof value.value==='number'&&Number.isFinite(value.value)||typeof value.value==='boolean')||typeof value.label!=='string'||!value.label||value.label.length>256||/[\u0000-\u001f\u007f]/.test(value.label)||value.color!==undefined&&(typeof value.color!=='string'||!/^#[a-f0-9]{6}$/i.test(value.color))||seen.has(typeof value.value+':'+String(value.value)))throw fail('PARSE',502);seen.add(typeof value.value+':'+String(value.value));return {value:value.value as string|number|boolean,label:value.label as string,...(value.color===undefined?{}:{color:value.color as string})};});
     if(this.filterCache.size>=512)this.filterCache.delete(this.filterCache.keys().next().value!);this.filterCache.set(key,{items,expires:now+120000});return {items};
   }
-  async uninstall(source:string):Promise<Row>{
+  async uninstall(source:string,expectedSha256?:string):Promise<Row>{
     if(this.active.has(source))throw fail('CONFLICT',409);
     const installed=this.host.registry.get(source);
     if(!installed)throw fail('NOT_FOUND',404);
     const bundled=this.packages.some(item=>item.source===source);
+    if(expectedSha256 !== undefined && (bundled || !/^[a-f0-9]{64}$/.test(expectedSha256) || installed.sha256 !== expectedSha256)) {
+      throw fail('CONFLICT',409);
+    }
     if(bundled){
       await this.host.setEnabled(source,false);
       return {source,status:'disabled',bundled:true};
     }
     const pending=(async()=>{
-      await this.host.uninstall(source);
+      await this.host.uninstall(source,expectedSha256);
       return {source,status:'uninstalled',bundled:false};
     })();
     this.active.set(source,pending);
     try{return await pending;}finally{this.active.delete(source);}
   }
   async execute(source: string, operation: 'enable'|'update'|'login'|'verify'|'logout'|'managed', body: Row, signal?: AbortSignal): Promise<Row> {
-    const fields=operation==='enable'?['enabled','requestKey']:operation==='update'?['action','requestKey','expectedSha256','expectedVersion','expectedCurrentVersion']:operation==='login'?['credentials','requestKey']:operation==='logout'?['requestKey']:operation==='managed'?['confirmed','enabled','requestKey']:['url','selector','requestKey'];if(Object.keys(body).some(key=>!fields.includes(key)))throw fail('BAD_REQUEST');
+    const fields=operation==='enable'?['enabled','requestKey']:operation==='update'?['action','requestKey','expectedSha256','expectedVersion','expectedCurrentVersion','expectedCurrentSha256']:operation==='login'?['credentials','requestKey']:operation==='logout'?['requestKey']:operation==='managed'?['confirmed','enabled','requestKey']:['url','selector','requestKey'];if(Object.keys(body).some(key=>!fields.includes(key)))throw fail('BAD_REQUEST');
     if (operation === 'enable') { if(typeof body.enabled!=='boolean')throw fail('BAD_REQUEST'); await this.host.setEnabled(source,body.enabled); return {source,enabled:body.enabled,status:'completed'}; }
     if (operation === 'update') {
       if(this.active.has(source))throw fail('CONFLICT',409);
       const pending = (async()=>{
-        if(body.action==='rollback'){await this.host.rollback(source);return {source,status:'completed',action:'rollback'};}
+        if (body.action === 'rollback') {
+          const current = this.host.registry.get(source)?.version ?? null;
+          const target = this.host.registry.previous(source)?.version ?? null;
+          if ((Object.hasOwn(body, 'expectedCurrentVersion') && body.expectedCurrentVersion !== current) ||
+              (Object.hasOwn(body, 'expectedVersion') && body.expectedVersion !== target)) throw fail('CONFLICT', 409);
+          await this.host.rollback(source);
+          return { source, status: 'completed', action: 'rollback' };
+        }
         if(body.action!==undefined && !['install','update'].includes(String(body.action)))throw fail('BAD_REQUEST');
         const item=this.packages.find(value=>value.source===source);if(!item)throw fail('NOT_FOUND',404);
         if((body.expectedSha256!==undefined&&body.expectedSha256!==item.sha256)||(body.expectedVersion!==undefined&&body.expectedVersion!==item.version)||(Object.hasOwn(body,'expectedCurrentVersion')&&body.expectedCurrentVersion!==(this.host.registry.get(source)?.version??null)))throw fail('CONFLICT',409);
+        if(body.expectedCurrentSha256!==undefined && this.host.registry.get(source)?.sha256!==body.expectedCurrentSha256)throw fail('CONFLICT',409);
         const path=resolve(this.packageDirectory,item.file);const rel=relative(resolve(this.packageDirectory),path);if(rel.startsWith('..')||isAbsolute(rel))throw fail('BLOCKED',403);
         await this.host.install(source,path,item.manifest,item.sha256);return {source,status:'completed',action:body.action ?? 'update',version:item.version};
       })(); this.active.set(source,pending);try{return await pending;}finally{this.active.delete(source);}

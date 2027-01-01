@@ -4,18 +4,21 @@ import {domainOrder, languages, sourceProtocol} from './public-contract.js';
 /** Shared defaults and validation for editable Web preferences. */
 export const preferenceDefinitions = {
   rememberedFilters: {default: {}},
-  seedColor:{default:0xFFC96442,min:0,max:0xffffffff},gridColumns:{default:0,choices:[0,2,3,4]},albumColumns:{default:3,choices:[1,2,3,4,5,6]},albumCollapsed:{default:false},
+  seedColor:{default:0xFFC96442,min:0,max:0xffffffff},gridColumns:{default:0,choices:[0,2,3,4]},previewColumns:{default:0,choices:[0,2,3,4,5,6,7,8]},albumColumns:{default:3,choices:[1,2,3,4,5,6]},albumCollapsed:{default:false},
+  homePreferLatest:{default:false},
   homeDimension:{default:'all',choices:['all','twoD','threeD','2d','3d']},homeMedia:{default:'all',choices:['all','image','video','voice','other']},
+  homeSourceDomains:{default:{} as Record<string,string>},
   domainOrder:{default:[] as string[]},homeCategories:{default:[] as string[]},homeExpandedDomains:{default:[] as string[]},
-  searchHistory:{default:[] as string[]},onboardingCompleted:{default:false},
+  searchHistory:{default:[] as string[]},searchHistories:{default:{} as Record<string,string[]>},onlineSearchSuggestions:{default:false},onboardingCompleted:{default:false},
   askCategoryOnFavorite:{default:false},libraryView:{default:'favorites',choices:['favorites','updates']},libraryFilterCategory:{default:''},librarySort:{default:'added',choices:['added','read','title','updated']},librarySortAsc:{default:false},libraryDisplay:{default:'grid',choices:['grid','list']},historyDisplay:{default:'list',choices:['grid','list']},downloadDisplay:{default:'list',choices:['grid','list']},libraryFilterKind:{default:'all',choices:['all',...sourceProtocol.mediaKinds]},libraryFilterSources:{default:[] as string[]},libraryFilterDownloaded:{default:false},libraryFilterUnread:{default:false},badgeUnread:{default:true},badgeDownloaded:{default:true},badgeSource:{default:true},
   libraryUpdateHours:{default:0,choices:[0,6,12,24,48,168]},updateOnlyMultiChapter:{default:true},updateSkipUnread:{default:false},updateSkipNotStarted:{default:false},autoDownloadNew:{default:false},deleteAfterRead:{default:false},autoSourceUpdates:{default:true},autoBackupHours:{default:24,choices:[0,12,24,72,168]},autoBackupKeep:{default:3,choices:[1,2,3,5,10]},
   tagDownloadIgnoredSources:{default:[] as string[]},tagDownloadReminders:{default:true},aggregateExcluded:{default:[] as string[]},blockedAuthorWorks:{default:{} as Record<string,string[]>},blockedTagAliases:{default:{} as Record<string,string[]>},blockPresets:{default:{} as Record<string,unknown>},
-  autoTranslateContent:{default:false},translateTargets:{default:Object.values(languages).map(item=>item.translationId) as string[]},appLockAfter:{default:0,choices:[0,60,300,900]},danmakuArea:{default:'topHalf',choices:['topQuarter','topHalf','bottomHalf','full']},
+  autoTranslateSearch:{default:false},autoTranslateContent:{default:false},translateTargets:{default:Object.values(languages).map(item=>item.translationId) as string[]},appLockAfter:{default:0,choices:[0,60,300,900]},danmakuArea:{default:'topHalf',choices:['topQuarter','topHalf','bottomHalf','full']},
   language:{default:'',choices:['',...Object.keys(languages)]},
-  theme:{default:'dark',choices:['light','dark','system']},notificationsEnabled:{default:false},
+  theme:{default:'system',choices:['light','dark','system']},notificationsEnabled:{default:false},
   dataSavingMode:{default:'off',choices:['off','standard','super']},
   preloadPages: {default:4,min:0,max:10},
+  verticalPlaybackMode:{default:'ask',choices:['ask','standard','immersive']},
   shortVideoPreloadCount:{default:2,min:0,max:20},shortVideoRetainedCount:{default:2,min:0,max:5},
   readerMode: {default:'vertical',choices:['vertical','leftToRight','rightToLeft']},
   readerDual: {default:'off',choices:['off','landscape','always']},
@@ -33,6 +36,7 @@ export const preferenceDefinitions = {
   novelTheme: {default:'paper',choices:['paper','white','green','dark','system']}, novelDim: {default:0,min:0,max:.7},
   novelMode:{default:'scroll',choices:['scroll','paged']},novelAnimate:{default:true},novelAutoScroll:{default:30,min:10,max:100},novelShowStatus:{default:true},novelTapToPage:{default:true},novelOrientation:{default:'auto',choices:['auto','portrait','landscape']},
   novelKeepScreenOn: {default:true}, novelSpeechRate: {default:1,min:.5,max:2},
+  videoDoubleTapSeekSeconds: {default:5,choices:[5,10,15,30]}, videoLongPressSpeed: {default:2,choices:[2,3,4]},
   voiceBackgroundPlayback: {default:false}, playbackRate: {default:1,min:.5,max:2},
   cacheLimitMb:{default:1024,min:0,max:1048576},pdfPagesPerFile:{default:300,min:0,max:5000},
   imageConcurrency: {default:6,min:2,max:12},
@@ -41,10 +45,33 @@ export const preferenceDefinitions = {
 } as const;
 export type PreferenceKey = keyof typeof preferenceDefinitions;
 export const preferenceDefaults = Object.fromEntries(Object.entries(preferenceDefinitions).map(([key,value])=>[key,value.default]));
+/** Native settings.json uses JSON-encoded all/source/domain tuples. Keep ambiguous old words in all only. */
+export function keywordHistoryBuckets(saved: unknown, legacy: unknown): Record<string, string[]> {
+  const entries = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 1000 &&
+    value.every(word => typeof word === 'string' && word.length <= 1024);
+  if (saved !== undefined && (!saved || typeof saved !== 'object' || Array.isArray(saved) || Object.keys(saved).length > 1000))
+    throw new Error('Invalid preference: searchHistories');
+  const buckets: Record<string,string[]> = Object.create(null);
+  for (const [key, words] of Object.entries(saved ?? {})) {
+    if (key.length > 512 || !entries(words)) throw new Error('Invalid preference: searchHistories');
+    buckets[key] = [...words];
+  }
+  if (legacy !== undefined && !entries(legacy)) throw new Error('Invalid preference: searchHistory');
+  const all = JSON.stringify(['all']);
+  if (entries(legacy) && legacy.length) buckets[all] = [...new Set([...(buckets[all] ?? []), ...legacy].map(x => x.trim()).filter(Boolean))].slice(0,30);
+  return buckets;
+}
 const integers=new Set(['seedColor','readerTapLayout','cacheLimitMb','pdfPagesPerFile','preloadPages','shortVideoPreloadCount','shortVideoRetainedCount','imageConcurrency','siteConcurrency','taskConcurrency','pageConcurrency','subscriptionIntervalMs']);
 export function validatePreferences(values:Record<string,unknown>):void {
   for(const [key,value] of Object.entries(values)) {
     const definition=preferenceDefinitions[key as PreferenceKey];if(!definition)continue;
+    if (key === 'homeSourceDomains') {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 1000 ||
+        Object.entries(value).some(([site,domain]) => !site || site.length > 256 || ['__proto__','constructor','prototype'].includes(site) ||
+          typeof domain !== 'string' || !domainOrder.includes(domain))) throw new Error('Invalid preference: ' + key);
+      continue;
+    }
+    if (key === 'searchHistories') { keywordHistoryBuckets(value, undefined); continue; }
     if (key === 'rememberedFilters') {
       if (!value || typeof value !== 'object' || Array.isArray(value) ||
           Object.entries(value).some(([scope, preset]) => !scope.startsWith('[') || typeof preset !== 'string' || preset.length > 65536)) {

@@ -7,26 +7,27 @@
 <p align="center">Explora doujinshi, anime para adultos, JAV, galerías, vídeos, novelas y juegos, y retoma lo que estabas viendo.</p>
 
 <p align="center">
-  <a href="https://github.com/drdon1234/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/drdon1234/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
+  <a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/twobirdsfly/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
   <img src="https://img.shields.io/badge/18%2B-Adult_content-C96442" alt="18+">
   <img src="https://img.shields.io/badge/Android_7.0%2B-333333" alt="Android 7.0+">
 </p>
 
-<p align="center"><a href="https://github.com/drdon1234/Hentai-Park/releases/latest">Descargar</a> · <a href="#screenshots">Demostración</a> · <a href="#features">Funciones</a> · <a href="#faq">Preguntas</a> · <a href="https://github.com/drdon1234/Hentai-Park/issues">Comentarios</a></p>
+<p align="center"><a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest">Descargar</a> · <a href="#screenshots">Demostración</a> · <a href="#features">Funciones</a> · <a href="#faq">Preguntas</a> · <a href="https://github.com/twobirdsfly/Hentai-Park/issues">Comentarios</a></p>
 
 > **18+** Solo para adultos y donde lo permita la ley local. El contenido procede de sitios externos; HentaiPark no lo aloja.
 
 ## Descarga y plataformas
 
-**[Descargar](https://github.com/drdon1234/Hentai-Park/releases/latest)**
+**Para el uso diario, recomiendo las versiones de Android y Windows.** En ambas he pulido a fondo la interfaz y los controles. Las demás siguen en pruebas.
 
-**Android 7.0+**
+- **Teléfonos y tabletas Android** admiten el APK para Android 7.0 o posterior. A la mayoría les corresponde `arm64-v8a`. La interfaz y los controles para tabletas siguen en pruebas.
+- **Windows** ofrece instaladores y archivos ZIP portátiles para x64 y ARM64.
+- **iPhone y iPad** requieren iOS o iPadOS 15 o posterior. Hay que firmar el IPA antes de instalarlo.
+- **macOS** 12 o posterior admite el ZIP universal para chips de Apple e Intel.
+- **Linux** En Ubuntu 26.04 x86_64 puedes descargar el paquete DEB de prueba o [compilarlo e instalarlo localmente](../../linux/DEVELOPMENT.md).
+- **Web** se puede [alojar en un servidor propio](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere una credencial de la instancia. Se recomienda HTTPS. En una red privada de confianza también se puede usar HTTP. Los clientes no se sincronizan automáticamente.
 
-[Plataformas e instalación](../../PLATFORMS.md)
-
-También puedes [alojar tu propia versión Web (Beta)](../../../clients/web/DEPLOYMENT.md) para navegadores de escritorio y móviles. Web sigue en fase beta y su experiencia continúa mejorando. Cada instancia es para una persona; el acceso remoto requiere HTTPS y una credencial de acceso. Web y Android mantienen datos separados, sin sincronización ni importación de copias entre plataformas.
-
-iOS requiere iOS 15 o posterior. Los archivos IPA deben firmarse antes de instalarlos; consulta las [diferencias entre plataformas](../../PLATFORMS.md#ios).
+[Plataformas e instalación](PLATFORMS.md)
 
 <a id="screenshots"></a>
 
@@ -63,11 +64,19 @@ Configura el acceso en Más → Sitios y el proxy en Más → Red cuando sea nec
 
 [Ver todos los sitios, rankings y servicios de búsqueda inversa de imágenes](SITES.md)
 
+## Repositorios recomendados de complementos de terceros
+
+> **Aviso legal**: Los repositorios de complementos de terceros enumerados a continuación se publican y mantienen de forma independiente por sus respectivos autores y no están afiliados a HentaiPark. Se incluyen solo como referencia y HentaiPark no audita, garantiza ni respalda su contenido o código. HentaiPark no asume ninguna responsabilidad por la seguridad, legalidad, disponibilidad ni los riesgos derivados del uso de complementos de terceros. Verifica la fuente y evalúa por tu cuenta si es seguro antes de instalar o actualizar un complemento.
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
+
 <a id="faq"></a>
 
 ## Limitaciones y preguntas
 
-La taberna requiere tu propio servicio de IA compatible con OpenAI. Los mensajes, ajustes del personaje, personaje del usuario y contenido coincidente de los libros se envían al servicio y pueden generar cargos. Consulta [Sitios y servicios](SITES.md) para las reglas e importación y exportación. Los recursos y conversaciones guardados se incluyen en copias sin cifrar; los ajustes de IA y las claves quedan excluidos.
+La taberna envía los mensajes, el historial, la definición del personaje, tu perfil de rol y las entradas pertinentes del libro de mundo al servicio de IA que elijas. Puede haber cargos. Las conversaciones de incógnito no se guardan automáticamente, pero generar una respuesta sigue enviando este contexto. Consulta [la taberna y los libros de mundo](SITES.md).
+
+Las sugerencias en línea están desactivadas de forma predeterminada. Al activarlas, los sitios pueden recibir el texto antes de que envíes la búsqueda. El modo incógnito desactiva estas sugerencias y pausa las comprobaciones automáticas de suscripciones, biblioteca y actualizaciones.
 
 La lectura, reproducción, comentarios, suscripciones y descargas dependen de cada sitio. Consulta las opciones disponibles en la app. Las actualizaciones de sitios pueden exigir actualizar la app.
 
@@ -75,7 +84,7 @@ La búsqueda por imagen envía imágenes al servicio elegido; el historial local
 
 **¿No puedes abrir un sitio o contenido?**
 
-Comprueba la conexión y sigue las indicaciones para iniciar sesión, confirmar tu edad o superar la verificación del sitio. En algunas regiones puede ser necesario un VPN o proxy; el sitio original controla el contenido y los permisos. Las comprobaciones de cumpleaños compatibles usan la fecha fija 1999-12-31 solo tras confirmar la mayoría de edad en el dispositivo; no leen tu fecha real.
+Comprueba la conexión y sigue las indicaciones para iniciar sesión, confirmar tu edad o superar la verificación del sitio. En algunas regiones puede ser necesario un VPN o proxy; el sitio original controla el contenido y los permisos.
 
 **¿Puedo enviar comentarios o chat?**
 
@@ -83,24 +92,40 @@ Los comentarios, respuestas y chat son de solo lectura. Si un recurso de juego r
 
 **¿Cómo guardo favoritos y progreso?**
 
-Exporta o restaura .parkbak en Más → Copia de seguridad. La restauración combina los datos y excluye las descargas. Puedes incluir opcionalmente el estado de acceso y confirmación de los sitios, incluidas las cookies, para usarlo en otro dispositivo. Las sesiones caducadas o vinculadas al dispositivo pueden requerir una nueva verificación. Las copias no están cifradas; guárdalas de forma segura. Las partidas en línea no se incluyen en .parkbak. La importación y exportación del juego solo abarca localStorage, no IndexedDB; los archivos exportados no están cifrados.
+Exporta o restaura .parkbak en Más → Copia de seguridad. La restauración combina los datos y excluye las descargas. Puedes incluir opcionalmente el estado de acceso y confirmación de los sitios, incluidas las cookies, para usarlo en otro dispositivo. Las sesiones caducadas o vinculadas al dispositivo pueden requerir una nueva verificación. Las copias con cuentas de sitios o cookies requieren cifrado.
+
+Las copias manuales se cifran con contraseña de forma predeterminada. Solo puedes desactivar el cifrado si no incluyen credenciales. Aun así, pueden contener personajes y conversaciones. Las copias automáticas se cifran con la clave local. La actualización no cifra los archivos antiguos, así que protégelos.
+
+Por defecto, las copias web incluyen la configuración de conexión y los parámetros del modelo. Para exportar claves API debes seleccionarlas expresamente y cifrar la copia. Las copias de la biblioteca de las aplicaciones nativas excluyen las claves del modelo.
+
+Las partidas en línea no se incluyen en .parkbak. La importación y exportación del juego solo abarca localStorage. Excluye IndexedDB y genera archivos sin cifrar.
 
 **¿Cómo informo de un problema?**
 
 Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, copias y URL firmadas completas.
 
+**Procura no abrir issues ni pull requests para añadir o eliminar complementos en este repositorio.** Los pull requests que añadan o eliminen complementos no pasarán la comprobación obligatoria para la fusión. Agradecemos los informes de errores y las correcciones de los complementos existentes.
+
 [Guía de registros](DIAGNOSTICS.md)
 
 ## Star History
 
-<a href="https://www.star-history.com/#drdon1234/Hentai-Park&amp;Date">
+<a href="https://www.star-history.com/#twobirdsfly/Hentai-Park&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date&amp;theme=dark">
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
-    <img alt="Estrellas a lo largo del tiempo" src="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
+    <img alt="Estrellas a lo largo del tiempo" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
 
+## Cómo empezó todo
+
+Todo empezó porque un amigo se quejaba de lo complicado que era encontrar lo que buscaba. Pensé en hacerle un juguetito y no esperaba que le interesara a tanta gente.
+
+La versión de Android quedó casi lista en unas dos semanas. Mi plan era adaptarla después a otras plataformas, pero Claude me bloqueó la cuenta, Gemini me pedía verificar mi identidad cada dos por tres y GPT podía volverse torpe de un momento a otro. Eso ralentizó bastante las actualizaciones.
+
+Si os encontráis algún fallo, podéis abrir un [issue](https://github.com/twobirdsfly/Hentai-Park/issues). También se agradecen los [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) para mejorar el proyecto.
+
 ---
 
-[AGPL-3.0 · Licencia](../../../LICENSE) · [Avisos de terceros](../../licenses/README.md) · [Plataformas](../../PLATFORMS.md)
+[AGPL-3.0 · Licencia](../../../LICENSE) · [Avisos de terceros](../../licenses/README.md) · [Plataformas](PLATFORMS.md)

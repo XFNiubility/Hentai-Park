@@ -1,10 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+// 管理插件、会话与网络代理。用调用编号关联受阻的公开读取，只有实际访问过的地址能进入验证流程。
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { createRequire } from 'node:module';
-import net from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,9 @@ import { isDeepStrictEqual, TextDecoder as HostTextDecoder } from 'node:util';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { Cookie, CookieJar } from 'tough-cookie';
 import {
+  // 旧插件提交的私有状态进入宿主缓存前移除已停用的字段。
+  stripRetiredFields,
+  compareVersions,
   operationCapability,
   toAbortError,
   toPluginError,
@@ -19,16 +23,28 @@ import {
   type PluginError,
   type PluginManifest,
 } from '@hentai-park/source-contract';
+import { HostError, type NetworkRequest, type NetworkResponse } from './network-primitives.js';
+import { BrowserDocumentQueue } from './browser-document-queue.js';
+import { validateNetworkUrl } from './network-target.js';
 import { chatRequest, connectChat, validateChatUrl, type ChatConnection, type ChatEvent } from './chat-network.js';
 import { challengePage, firewallPage, responseChallenge } from './challenge.js';
 import { unwrapHlsResource } from './hls-envelope.js';
 import { decodeImage } from './image.js';
 import { validatePrivateState, validateSourceSettings, type PrivateStateOptions } from './private-state.js';
+import { siteRequestHeaders, importCookieHeader } from './private-state.js';
 import { configureHttpProxy, connectPinnedTunnel, hasHttpProxy, pinnedProxyAgent } from './proxy.js';
 import { requestPinnedStream } from './stream.js';
 import { hostAllowed, mediaRequestHeaders, redirectRequest, REDIRECT_STATUSES } from './transport-policy.js';
 import { configureSourceUserAgent, getSourceUserAgent, withDefaultUserAgent } from './user-agent.js';
 
+export { configureFakeIpAllowed, isFakeIpAllowed, isPrivateAddress } from './network-primitives.js';
+export { isLanAddress } from './stream.js';
+export { parseHttpProxy } from './proxy.js';
+export { configureDoh, validateDoh, lookupSite } from './doh.js';
+export { HostError, validateNetworkUrl, type NetworkRequest, type NetworkResponse };
+export { BrowserDocumentQueue };
+export { nativeCookieJar } from './native-cookie-backup.js';
+export { inspectVerificationDocument } from './challenge.js';
 export {
   challengePage,
   chatRequest,
@@ -54,43 +70,6 @@ export {
 };
 export type { ChatConnection, ChatEvent, PrivateStateOptions };
 
-export class HostError extends Error {
-  readonly code: string;
-  readonly details?: Record<string, unknown>;
-  readonly status?: number;
-  constructor(code: string, message: string, details?: Record<string, unknown>) {
-    super(message);
-    this.name = 'HostError';
-    this.code = code;
-    this.details = details;
-    if (typeof details?.status === 'number') this.status = details.status;
-  }
-}
-
-export interface NetworkRequest {
-  url: string;
-  method?: string;
-  headers?: Record<string, string>;
-  body?: string;
-  bodyBase64?: string;
-  responseType?: 'text' | 'base64';
-  followRedirects?: boolean;
-  mode?: 'auto' | 'browser' | 'native';
-  origin?: string;
-  readOnly?: boolean;
-  connectAddress?: string;
-  timeout?: number;
-  invocation?: string;
-  signal?: AbortSignal;
-}
-
-export interface NetworkResponse {
-  status: number;
-  headers: Record<string, string>;
-  body: string;
-  url: string;
-}
-
 export interface SourceBrowserCookie {
   name: string;
   value: string;
@@ -112,8 +91,14 @@ export interface SourceBrowserInput {
   session?: boolean;
 }
 
+export interface BrowserNetworkResponse extends NetworkResponse {
+  cookies?: SourceBrowserCookie[];
+  /** 仅宿主可确认此请求最终持久化的本站快照。不会传给插件。 */
+  cookiesCommitted?: (snapshot: SourceBrowserCookie[]) => void;
+}
+
 export interface SourceBrowserExecutor {
-  request(input: SourceBrowserInput): Promise<NetworkResponse & { cookies?: SourceBrowserCookie[] }>;
+  request(input: SourceBrowserInput): Promise<BrowserNetworkResponse>;
   dispose?(source?: string): Promise<void>;
 }
 
@@ -122,151 +107,6 @@ function runnerError(error: PluginError): HostError {
     new HostError(error.code, error.message, error.details as Record<string, unknown> | undefined),
     error,
   );
-}
-
-function ipv6Bits(input: string): bigint {
-  let value = input.toLowerCase();
-  if (value.includes('.')) {
-    const at = value.lastIndexOf(':');
-    const p = value.slice(at + 1).split('.').map(Number);
-    value =
-      value.slice(0, at + 1) +
-      (p[0]! * 256 + p[1]!).toString(16) +
-      ':' +
-      (p[2]! * 256 + p[3]!).toString(16);
-  }
-  const halves = value.split('::');
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves[1] ? halves[1].split(':') : [];
-  const parts =
-    halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
-  return parts.reduce((bits, part) => (bits << 16n) | BigInt(parseInt(part, 16)), 0n);
-}
-
-const BENCHMARK_IPV6_PREFIX = ipv6Bits('2001:2::');
-const prefixContains = (value: bigint, prefix: bigint, length: number) =>
-  value >> BigInt(128 - length) === prefix >> BigInt(128 - length);
-
-let allowFakeIpRanges = false;
-/**
- * Align with lib/engine/public_media_address.dart: Clash / Mihomo / sing-box / Surge map domains
- * into RFC 2544 (198.18.0.0/15) and RFC 5180 (2001:2::/48) in TUN fake-ip mode while TLS still
- * verifies the original hostname and certificate chain.
- */
-export function configureFakeIpAllowed(allowed: boolean) {
-  allowFakeIpRanges = allowed;
-}
-
-export function isFakeIpAllowed(): boolean {
-  return allowFakeIpRanges;
-}
-
-export function isPrivateAddress(address: string, permitFakeIp = allowFakeIpRanges): boolean {
-  const v = address.toLowerCase().replace(/^\[|\]$/g, '');
-  const family = net.isIP(v);
-  if (family === 4) {
-    const [a, b, c, d] = v.split('.').map(Number) as [number, number, number, number];
-    if (permitFakeIp && a === 198 && (b === 18 || b === 19)) return false;
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && (b === 168 || (b === 0 && c === 0 && d !== 9 && d !== 10) || (b === 0 && c === 2) || (b === 88 && c === 99))) ||
-      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-      (a === 203 && b === 0 && c === 113) ||
-      a >= 224
-    );
-  }
-  if (family !== 6 || v.includes('%')) return true;
-  const bits = ipv6Bits(v);
-  const embedded = () => {
-    const value = Number(bits & 0xffffffffn);
-    return isPrivateAddress(
-      [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join('.'),
-      permitFakeIp,
-    );
-  };
-  if (bits >> 32n === 0xffffn || bits >> 32n === 0x64ff9b0000000000000000n) return embedded();
-  if (permitFakeIp && prefixContains(bits, BENCHMARK_IPV6_PREFIX, 48)) return false;
-  if (
-    v === '::' ||
-    v === '::1' ||
-    /^f[cd]/.test(v) ||
-    /^fe[89ab]/.test(v) ||
-    v.startsWith('2001:db8:') ||
-    v.startsWith('3fff:')
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export async function validateNetworkUrl(
-  raw: string,
-  domains: string[] | undefined,
-  lookup: typeof dns.lookup = dns.lookup,
-  allowPort = false,
-  connectAddress?: string,
-) {
-  let target: URL;
-  try {
-    target = new URL(raw);
-  } catch {
-    throw new HostError('BLOCKED', 'invalid URL');
-  }
-  if (
-    target.protocol !== 'https:' ||
-    target.username ||
-    target.password ||
-    target.hostname === 'localhost' ||
-    target.hostname.endsWith('.local') ||
-    (!allowPort && Boolean(target.port)) ||
-    (domains !== undefined && !hostAllowed(target.hostname, domains))
-  ) {
-    throw new HostError('BLOCKED', 'network target is outside declared domains');
-  }
-
-  // Explicit direct route IP (e.g., pica.js route probing): validate public IP while preserving original target hostname for TLS SNI
-  if (connectAddress !== undefined) {
-    const ipFamily = net.isIP(connectAddress);
-    if (!ipFamily || isPrivateAddress(connectAddress, false)) {
-      throw new HostError('BLOCKED', 'connectAddress must be a public IP literal');
-    }
-    return { target, addresses: [{ address: connectAddress, family: ipFamily }] };
-  }
-
-  // When an instance HTTP/HTTPS CONNECT proxy is configured and default lookup is used,
-  // avoid poisoned local DNS resolution and let the proxy resolve the public hostname remotely.
-  const ipLiteralFamily = net.isIP(target.hostname.replace(/^\[|\]$/g, ''));
-  if (ipLiteralFamily) {
-    if (isPrivateAddress(target.hostname)) throw new HostError('BLOCKED', 'private address is blocked');
-    return { target, addresses: [{ address: target.hostname.replace(/^\[|\]$/g, ''), family: ipLiteralFamily }] };
-  }
-  if (hasHttpProxy() && lookup === dns.lookup) {
-    return { target, addresses: [{ address: 'proxy-remote', family: 4 }] };
-  }
-
-  let addresses;
-  try {
-    addresses = await lookup(target.hostname, { all: true });
-  } catch {
-    throw new HostError('NETWORK', 'host resolution failed', {
-      reason: 'DNS',
-      transport: 'native',
-      host: target.hostname,
-    });
-  }
-  if (!addresses.length || addresses.some((a) => isPrivateAddress(a.address))) {
-    throw new HostError('BLOCKED', 'private address is blocked', {
-      reason: 'PRIVATE_ADDRESS',
-      transport: 'native',
-      host: target.hostname,
-    });
-  }
-  return { target, addresses };
 }
 
 function decodeBodyText(bytes: Uint8Array, contentType?: string | null): string {
@@ -409,9 +249,11 @@ export async function fetchPinnedResource(
             resHeaders.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
           }
           const status = res.statusCode ?? 502;
+          const emptyBody = options.method === 'HEAD' || [204, 205, 304].includes(status);
+          if (emptyBody) res.resume();
           done(
             new Response(
-              options.method === 'HEAD' || [204, 205, 304].includes(status)
+              emptyBody
                 ? null
                 : (Readable.toWeb(res) as ReadableStream<Uint8Array>),
               { status, headers: resHeaders },
@@ -475,6 +317,7 @@ export class NetworkBroker {
     private readonly jar?: CookieJar,
     private readonly persistCookies?: () => Promise<void>,
     private readonly maxResponseBytes = 32 * 1024 * 1024,
+    private readonly siteHeaders: Record<string, string> = {},
   ) {}
 
   async request(req: NetworkRequest): Promise<NetworkResponse> {
@@ -559,14 +402,20 @@ export class NetworkBroker {
         if (cookie) req = { ...req, headers: { ...req.headers, cookie } };
       }
 
+      const outgoing = { ...req };
+      if (siteCredentials && sourceTarget && target.protocol === 'https:' && !target.port && Object.keys(this.siteHeaders).length) {
+        const headers = new Headers(req.headers);
+        for (const [key,value] of Object.entries(this.siteHeaders)) headers.set(key,value);
+        outgoing.headers = Object.fromEntries(headers.entries());
+      }
       const response =
         this.fetchImpl === fetch
-          ? await pinnedRequest(target, req, addresses, this.maxResponseBytes).catch((error) => {
+          ? await pinnedRequest(target, outgoing, addresses, this.maxResponseBytes).catch((error) => {
               throw req.signal?.aborted ? runnerError(toAbortError(req.signal)) : error;
             })
           : await this.fetchImpl(target, {
               method: req.method ?? 'GET',
-              headers: req.headers,
+              headers: outgoing.headers,
               body: req.bodyBase64 ? Buffer.from(req.bodyBase64, 'base64') : req.body,
               redirect: 'manual',
               signal: req.signal,
@@ -575,10 +424,13 @@ export class NetworkBroker {
             });
 
       if (sourceTarget && this.jar) {
-        for (const cookie of response.headers.getSetCookie()) {
-          await this.jar.setCookie(cookie, target.href, { ignoreError: true });
+        const setCookies = response.headers.getSetCookie();
+        if (setCookies.length > 0) {
+          for (const cookie of setCookies) {
+            await this.jar.setCookie(cookie, target.href, { ignoreError: true });
+          }
+          await this.persistCookies?.();
         }
-        await this.persistCookies?.();
       }
 
       if (REDIRECT_STATUSES.has(response.status) && req.followRedirects !== false) {
@@ -646,7 +498,28 @@ export class IsolatedStore {
   }
 }
 
+// 仅在进程内传递失败读取对应的地址。Symbol 不会进入 JSON、插件错误详情或持久化结果。
+export type BrowserStage = 'challenge' | 'confirmation' | 'resuming';
+export const browserProgress = new AsyncLocalStorage<(stage: BrowserStage) => void>();
+export const verificationPage = Symbol('verificationPage');
+export interface VerificationPage {
+  source: string; url: string; artifact: string; readKey?: string; retried?: boolean;
+}
+// 只把回调放在服务端调用记录中。子进程的网络消息不能指定会话、读取摘要或替代执行器。
+type ResumeRead = (input: SourceBrowserInput) => ReturnType<SourceBrowserExecutor['request']> | undefined;
+export const verificationReads = new AsyncLocalStorage<(key: string) => ResumeRead | undefined>();
+type RequestBroker = {
+  request(request: NetworkRequest, resume?: ResumeRead): Promise<NetworkResponse>;
+};
+
 interface Pending {
+  resume?: ResumeRead;
+  report?: (stage: BrowserStage) => void;
+  searchDeadlineAt?: number;
+  challengeDeadlineAt?: number;
+  challengeUrl?: string;
+  lastDocument?: string;
+  unsafe?: boolean;
   resolve: (v: unknown) => void;
   reject: (e: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -666,7 +539,7 @@ export class SourceRunnerClient {
   constructor(
     private readonly runnerPath: string,
     private readonly sourcePath: string,
-    private readonly broker?: Pick<NetworkBroker, 'request'>,
+    private readonly broker?: RequestBroker,
     private readonly runtimePath?: string,
     private readonly native?: (operation: string, args: Record<string, unknown>) => Promise<unknown>,
   ) {}
@@ -750,6 +623,13 @@ export class SourceRunnerClient {
     this.pending.delete(id);
     clearTimeout(p.timer);
     p.signal?.removeEventListener('abort', p.cancel);
+    if (error instanceof HostError && !p.unsafe) {
+      // 声明式确认必须指向本次实际读取的页面，不接受插件指定的任意网址。
+      const url = error.code === 'CONFIRM_REQUIRED' && 'confirmationUrl' in error && error.confirmationUrl === p.lastDocument
+        ? p.lastDocument
+        : ['CLOUDFLARE', 'VERIFICATION_REQUIRED'].includes(error.code) ? p.challengeUrl : undefined;
+      if (url) Object.assign(error, { [verificationPage]: url });
+    }
     error ? p.reject(error) : p.resolve(result);
   }
 
@@ -796,15 +676,31 @@ export class SourceRunnerClient {
           const child = this.child;
           const controller = new AbortController();
           const invocationId = typeof msg.request.invocation === 'string' ? msg.request.invocation : undefined;
+          const pending = invocationId ? this.pending.get(invocationId) : undefined;
+          const request = msg.request;
+          const read = ['GET', 'HEAD'].includes((request.method ?? 'GET').toUpperCase()) &&
+            request.body == null && request.bodyBase64 == null && !request.connectAddress;
+          if (pending && !read) pending.unsafe = true;
           this.network.set(msg.id, { controller, invocationId });
           void this.broker
-            .request({ ...msg.request, signal: controller.signal })
+            .request({
+              ...msg.request,
+              signal: controller.signal,
+              searchDeadlineAt: pending?.searchDeadlineAt,
+              challengeDeadlineAt: pending?.challengeDeadlineAt,
+              reportStage: pending?.report,
+            }, read && !pending?.unsafe ? pending?.resume : undefined)
             .then(
               (result) => {
+                if (pending && read) pending.lastDocument = result.url;
                 if (!this.closed) this.write(child, JSON.stringify({ id: msg.id, result }) + '\n');
               },
               (error) => {
-                if (!this.closed) this.write(child, JSON.stringify({ id: msg.id, error: toPluginError(error) }) + '\n');
+                const failure = toPluginError(error);
+                if (pending && read && ['CLOUDFLARE', 'VERIFICATION_REQUIRED'].includes(failure.code)) {
+                  pending.challengeUrl = request.url;
+                }
+                if (!this.closed) this.write(child, JSON.stringify({ id: msg.id, error: failure }) + '\n');
               },
             )
             .finally(() => this.network.delete(msg.id));
@@ -825,7 +721,7 @@ export class SourceRunnerClient {
     this.network.clear();
   }
 
-  request(method: string, params: unknown, timeoutMs = 45000, signal?: AbortSignal): Promise<unknown> {
+  request(method: string, params: unknown, timeoutMs = 45000, signal?: AbortSignal, searchDeadlineAt?: number, resume?: ResumeRead): Promise<unknown> {
     if (signal?.aborted) return Promise.reject(runnerError(toAbortError(signal)));
     if (this.closed) return Promise.reject(runnerError(toPluginError({ code: 'CANCELLED' })));
     this.start();
@@ -866,7 +762,7 @@ export class SourceRunnerClient {
       const budgetMs = Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 45000, 1), 300000);
       const deadlineAt = Date.now() + Math.ceil(budgetMs);
       const timer = setTimeout(() => stop('TIMEOUT'), budgetMs);
-      this.pending.set(id, { resolve: done, reject, timer, signal, cancel });
+      this.pending.set(id, { resume, report: browserProgress.getStore(), resolve: done, reject, timer, signal, cancel, searchDeadlineAt, challengeDeadlineAt: Math.min(searchDeadlineAt ?? Infinity, deadlineAt) });
       signal?.addEventListener('abort', cancel, { once: true });
       this.write(child, JSON.stringify({ id, method, params, deadlineAt }) + '\n');
     });
@@ -895,8 +791,15 @@ export interface SourceHostOptions {
   runtimePath?: string;
   pluginDirectory?: string;
   stateDirectory?: string;
+  // 密钥由 Web 实例管理，站点脚本只能读取自己的解密结果。
+  stateCipher?: {seal(purpose:string,data:string):string; open(purpose:string,data:string):string};
   onError?: (error: unknown) => void;
   browserExecutor?: SourceBrowserExecutor;
+}
+
+function pluginSettings(settings: Record<string, unknown>) {
+  const { siteRequestHeaders, siteUserAgent, siteCookieImport, ...plugin } = settings;
+  return plugin;
 }
 
 interface PrivateSourceState {
@@ -914,10 +817,7 @@ interface RunnerEntry {
 }
 
 export class SourceHost {
-  private readonly challengeTargets = new Map<string, string>();
-  verificationTarget(source: string) {
-    return this.challengeTargets.get(source) ?? this.registry.get(source)?.manifest.homepage;
-  }
+  private readonly browserDocuments = new BrowserDocumentQueue();
   private idleTimer?: ReturnType<typeof setInterval>;
   private mutation: Promise<unknown> = Promise.resolve();
   private browserExecutor?: SourceBrowserExecutor;
@@ -932,31 +832,33 @@ export class SourceHost {
     manifest: PluginManifest,
     state: PrivateSourceState,
     cookies: SourceBrowserCookie[],
-    initial: SourceBrowserCookie[] = [],
+    initial?: SourceBrowserCookie[],
     signal?: AbortSignal,
+    cookiesCommitted?: BrowserNetworkResponse['cookiesCommitted'],
   ) {
     if (signal?.aborted) throw runnerError(toAbortError(signal));
-    const jar = CookieJar.deserializeSync(state.jar.serializeSync()!);
+    // 未改变任何条目时不克隆、加密或重写站点私有状态。
+    let changed: CookieJar | undefined;
+    const writable = () => changed ??= CookieJar.deserializeSync(state.jar.serializeSync()!);
     const key = (c: SourceBrowserCookie) => [c.domain.replace(/^\./, ''), c.path ?? '/', c.name].join('\n');
-    const final = new Map(cookies.map((c) => [key(c), c]));
-    for (const c of initial) {
-      if (!final.has(key(c))) {
+    // 验证期间本站可能已续期或退出。只合并浏览器本次修改且宿主没有另外更新的条目。
+    const before = new Map(initial?.map(c => [key(c), c]));
+    const current = initial ? new Map(this.cookiesForBrowser(manifest, state).map(c => [key(c), c])) : undefined;
+    const final = new Map(cookies.map(c => [key(c), c]));
+    for (const [id, c] of before) {
+      if (!final.has(id) && isDeepStrictEqual(current?.get(id), c)) {
         const domain = c.domain.replace(/^\./, '');
-        const current = jar
-          .serializeSync()!
-          .cookies.find((v) => v.domain === domain && v.path === (c.path ?? '/') && v.key === c.name);
-        if (current?.value === c.value) {
-          jar.setCookieSync(
-            new Cookie({ key: c.name, value: '', domain, path: c.path ?? '/', maxAge: 0 }),
-            'https://' + domain + '/',
-          );
-        }
+        writable().setCookieSync(
+          new Cookie({ key: c.name, value: '', domain, path: c.path ?? '/', maxAge: 0 }),
+          'https://' + domain + '/',
+        );
       }
     }
-    for (const c of cookies) {
+    for (const [id, c] of final) {
       const domain = c.domain.replace(/^\./, '');
       if (!hostAllowed(domain, manifest.domains)) continue;
-      jar.setCookieSync(
+      if (current && (!isDeepStrictEqual(current.get(id), before.get(id)) || isDeepStrictEqual(before.get(id), c))) continue;
+      writable().setCookieSync(
         new Cookie({
           key: c.name,
           value: c.value,
@@ -972,7 +874,16 @@ export class SourceHost {
       );
     }
     if (signal?.aborted) throw runnerError(toAbortError(signal));
+    const jar = changed;
+    const canReuse = cookiesCommitted && current && isDeepStrictEqual(before, current);
+    if (!jar) {
+      if (canReuse) cookiesCommitted([...current.values()]);
+      return;
+    }
     const previous = state.jar;
+    // 宿主会合并重复键、限制域名并强制安全属性。只允许本次读取独占的快照回到原上下文。
+    // 写入期间其他请求的更新或登录变化不能让旧页面获得新的凭据。
+    const snapshot = canReuse ? this.cookiesForBrowser(manifest, { ...state, jar }) : undefined;
     state.jar = jar;
     try {
       await this.persistState(manifest.key);
@@ -980,6 +891,7 @@ export class SourceHost {
       if (state.jar === jar) state.jar = previous;
       throw error;
     }
+    if (snapshot && state.jar === jar && !signal?.aborted) cookiesCommitted?.(snapshot);
   }
 
   async completeVerification(
@@ -994,9 +906,9 @@ export class SourceHost {
     await this.syncBrowserCookies(record.manifest, state, cookies, initial, signal);
   }
 
-  private sourceBroker(manifest: PluginManifest, state: PrivateSourceState): Pick<NetworkBroker, 'request'> {
+  private sourceBroker(manifest: PluginManifest, state: PrivateSourceState): RequestBroker {
     return {
-      request: async (request) => {
+      request: async (request, resume) => {
         if (request.mode !== 'browser') {
           const result = await new NetworkBroker(
             manifest,
@@ -1004,18 +916,17 @@ export class SourceHost {
             dns.lookup,
             state.jar,
             () => this.persistState(manifest.key),
+            undefined, siteRequestHeaders(state.settings),
           ).request(request);
           const code = responseChallenge(
             {
               ...result,
+              readySelector: manifest.network?.confirmation?.readySelector,
               body: request.responseType === 'base64' ? Buffer.from(result.body, 'base64').toString('utf8') : result.body,
             },
             true,
           );
           if (code) {
-            if (code === 'CLOUDFLARE' && hostAllowed(new URL(request.url).hostname, manifest.domains)) {
-              this.challengeTargets.set(manifest.key, request.url);
-            }
             // Preserve result.status so Park.createDomainResolver can detect 403 CLOUDFLARE and switch domains!
             throw new HostError(code, 'Site verification required', {
               reason: code === 'BLOCKED' ? 'FIREWALL_BLOCKED' : 'SITE_CHALLENGE',
@@ -1026,20 +937,22 @@ export class SourceHost {
           }
           return result;
         }
-        if (!this.browserExecutor) throw new HostError('UNSUPPORTED', 'browser request executor is unavailable');
+        const executor = this.browserExecutor;
+        if (!executor) throw new HostError('UNSUPPORTED', 'browser request executor is unavailable');
         await validateNetworkUrl(request.url, manifest.domains);
-        const initial = await this.browserCookies(manifest.key);
-        const result = await this.browserExecutor
-          .request({ source: manifest.key, manifest, request, cookies: initial })
-          .catch((error) => {
-            if (!request.signal?.aborted && ['CLOUDFLARE', 'VERIFICATION_REQUIRED'].includes(toPluginError(error).code)) {
-              this.challengeTargets.set(manifest.key, request.url);
-            }
-            throw error;
-          });
-        if (request.signal?.aborted) throw runnerError(toAbortError(request.signal));
-        if (result.cookies) await this.syncBrowserCookies(manifest, state, result.cookies, initial, request.signal);
-        return { status: result.status, headers: result.headers, body: result.body, url: result.url };
+        // 排到队首再读取本站快照。下一次请求必须等到本次回写完成，包括人工验证后的重读。
+        return this.browserDocuments.run(manifest.key, request.signal, async () => {
+          const initial = await this.browserCookies(manifest.key);
+          if (request.signal?.aborted) throw runnerError(toAbortError(request.signal));
+          const input = { source: manifest.key, manifest, request, cookies: initial };
+          const result = await (resume?.(input) ?? executor.request(input));
+          if (request.signal?.aborted) throw runnerError(toAbortError(request.signal));
+          if (result.cookies && result.status >= 200 && result.status < 300) {
+            await validateNetworkUrl(result.url, manifest.domains);
+            await this.syncBrowserCookies(manifest, state, result.cookies, initial, request.signal, result.cookiesCommitted);
+          }
+          return { status: result.status, headers: result.headers, body: result.body, url: result.url };
+        });
       },
     };
   }
@@ -1127,7 +1040,9 @@ export class SourceHost {
       };
       if (this.options.stateDirectory) {
         try {
-          const saved = JSON.parse(await readFile(resolve(this.options.stateDirectory, source + '.json'), 'utf8'));
+          if (!this.options.stateCipher) throw new HostError('CONFIG','Missing private state key');
+          const encoded = await readFile(resolve(this.options.stateDirectory, source + '.json'), 'utf8');
+          const saved = JSON.parse(this.options.stateCipher.open('host:' + source, encoded));
           state = {
             jar: CookieJar.deserializeSync(saved.cookies),
             data: saved.data ?? {},
@@ -1166,7 +1081,9 @@ export class SourceHost {
       settingsUpdatedAt: state.settingsUpdatedAt,
     });
     const destination = resolve(this.options.stateDirectory, source + '.json');
-    const action = this.stateWriting.then(() => atomicWrite(destination, data));
+    if (!this.options.stateCipher) throw new HostError('CONFIG','Missing private state key');
+    const encoded = this.options.stateCipher.seal('host:' + source, data);
+    const action = this.stateWriting.then(() => atomicWrite(destination, encoded));
     this.stateWriting = action.catch(() => {});
     await action;
   }
@@ -1174,6 +1091,7 @@ export class SourceHost {
   private async native(source: string, manifest: PluginManifest, operation: string, args: Record<string, unknown>) {
     const state = await this.privateState(source);
     if (operation === 'persist') {
+      stripRetiredFields(source,args.data);
       state.data = args.data;
       await this.persistState(source);
       return null;
@@ -1228,7 +1146,7 @@ export class SourceHost {
   private withSourceExecution<T>(
     source: string,
     options: { signal?: AbortSignal; timeoutMs?: number },
-    action: (signal: AbortSignal) => Promise<T>,
+    action: (signal: AbortSignal, deadlineAt: number) => Promise<T>,
   ): Promise<T> {
     if (options.signal?.aborted) return Promise.reject(runnerError(toAbortError(options.signal)));
     let queue = this.sourceExecutions.get(source);
@@ -1241,6 +1159,7 @@ export class SourceHost {
       return Promise.reject(new HostError('RATE_LIMITED', 'operation limit'));
     }
     const budget = Math.min(Math.max(Number.isFinite(options.timeoutMs) ? options.timeoutMs! : 45000, 1), 300000);
+    const deadlineAt = Date.now() + Math.ceil(budget);
     const signal = AbortSignal.any([
       current.controller.signal,
       AbortSignal.timeout(Math.ceil(budget)),
@@ -1269,7 +1188,7 @@ export class SourceHost {
           signal.removeEventListener('abort', job.cancel);
           try {
             if (signal.aborted) throw runnerError(toAbortError(signal));
-            resolve(await action(signal));
+            resolve(await action(signal, deadlineAt));
           } catch (error) {
             reject(error);
           }
@@ -1405,7 +1324,7 @@ export class SourceHost {
 
   constructor(
     private readonly runnerPath: string,
-    private readonly appVersion = '0.14.8',
+    private readonly appVersion = '0.20.0',
     private readonly options: SourceHostOptions = {},
   ) {
     this.browserExecutor = options.browserExecutor;
@@ -1430,8 +1349,8 @@ export class SourceHost {
   loadManifest(input: unknown): PluginManifest {
     validateManifest(input);
     const m = input as PluginManifest;
-    if (!compatible(this.appVersion, m.minAppVersion)) {
-      throw new HostError('INCOMPATIBLE', 'plugin requires newer app');
+    if (!compatible(this.appVersion, m.minAppVersion, m.maxAppVersion)) {
+      throw new HostError('INCOMPATIBLE', 'plugin is incompatible with this app version');
     }
     return m;
   }
@@ -1451,9 +1370,9 @@ export class SourceHost {
     pluginPath: string,
     method: string,
     params?: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; signal?: AbortSignal; searchDeadlineAt?: number } = {},
   ) {
-    return this.withSourceExecution(manifest.key, options, async (signal) => {
+    return this.withSourceExecution(manifest.key, options, async (signal, deadlineAt) => {
       const m = this.loadManifest(manifest);
       const state = await this.privateState(m.key);
       if (signal.aborted) throw runnerError(toAbortError(signal));
@@ -1462,13 +1381,25 @@ export class SourceHost {
       if (!operationCapability(method) || m.capabilities?.[operationCapability(method)!] !== true) {
         throw new HostError('UNSUPPORTED', 'capability is not declared');
       }
+      const canVerify = ['feed','search','searchLink','metadataSearch','detail','metadataDetail','voiceDirectory'].includes(method);
+      const readKey = canVerify && registered ? createHash('sha256')
+        .update(JSON.stringify([m.key, registered.sha256 ?? registered.packagePath, method, params])).digest('hex') : undefined;
+      const claim = readKey ? verificationReads.getStore()?.(readKey) : undefined;
+      let retried = false;
+      const resume: ResumeRead | undefined = claim && (input => {
+        const result = claim(input);
+        if (result) retried = true;
+        return result;
+      });
       const entry = await this.reserveClient(m, pluginPath, state, signal);
       try {
         const result = await entry.client.request(
           'invoke',
-          { method, params, expectedManifest: m, stateSnapshot: { data: state.data, settings: state.settings } },
-          options.timeoutMs,
+          { method, params, expectedManifest: m, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) } },
+          Math.max(1, deadlineAt - Date.now()),
           signal,
+          options.searchDeadlineAt,
+          resume,
         );
         if (['chapter', 'videos', 'voiceResource', 'resolveImage', 'album'].includes(method)) {
           this.rememberMedia(
@@ -1482,7 +1413,20 @@ export class SourceHost {
         }
         return result;
       } catch (error) {
-        throw toPluginError(error);
+        const failure = toPluginError(error);
+        const target = error instanceof HostError && verificationPage in error ? error[verificationPage] : undefined;
+        if (registered && typeof target === 'string' && target.length <= 8192 &&
+            canVerify &&
+            (failure.code !== 'CONFIRM_REQUIRED' || m.network?.confirmation)) {
+          const page = new URL(target);
+          if (page.protocol === 'https:' && !page.port && !page.username && !page.password && hostAllowed(page.hostname, m.domains)) {
+            const context: VerificationPage = {
+              source: m.key, url: page.href, artifact: registered.sha256 ?? registered.packagePath, readKey, retried,
+            };
+            Object.assign(failure, { [verificationPage]: context });
+          }
+        }
+        throw failure;
       } finally {
         this.releaseRunnerSlot(entry);
       }
@@ -1581,6 +1525,19 @@ export class SourceHost {
     return action;
   }
 
+  assertInstallOrigin(source: string, origin?: SourceRegistryRecord['origin']) {
+    const previous = this.registry.get(source);
+    if (!previous) return;
+    // Bundled and legacy official packages have no origin metadata.
+    const old = previous.origin;
+    if ((!old || old.official === true) && (!origin || origin.official === true)) return;
+    if (old && origin && !old.official && !origin.official) {
+      if (old.repository && old.repository === origin.repository) return;
+      if (!old.repository && !origin.repository && old.url && old.url === origin.url) return;
+    }
+    throw new HostError('BLOCKED', 'source ownership change requires uninstall');
+  }
+
   async install(
     source: string,
     packagePath: string,
@@ -1604,6 +1561,7 @@ export class SourceHost {
   ) {
     const m = this.loadManifest(manifestInput);
     if (m.key !== source) throw new HostError('INVALID_MANIFEST', 'source key mismatch');
+    this.assertInstallOrigin(source, origin);
     if (!expectedSha256 || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
       throw new HostError('INVALID_MANIFEST', 'trusted checksum required');
     }
@@ -1637,12 +1595,12 @@ export class SourceHost {
         sha256: digest,
         enabled: previous ? previous.enabled : true,
         updatedAt: new Date().toISOString(),
+        ...(origin ? { origin: structuredClone(origin) } : {}),
       },
     });
     await this.journal.flush();
     try {
       await this.dispose(source);
-      if (origin) record.next!.origin = structuredClone(origin);
       this.registry.upsert(record.next!);
       await this.registry.flush();
       this.index.add({
@@ -1669,16 +1627,18 @@ export class SourceHost {
    * Uninstall a plugin (custom or withdrawn official plugin): cleans up runtime, browser session,
    * registry entry, and source private state/cookies while preserving user library, history, and downloads.
    */
-  async uninstall(source: string) {
+  async uninstall(source: string, expectedSha256?: string) {
     const action = this.mutation.then(async () => {
       const existing = this.registry.get(source);
       if (!existing) throw new HostError('NOT_FOUND', 'source not installed');
+      if (expectedSha256 !== undefined && existing.sha256 !== expectedSha256) {
+        throw new HostError('CONFLICT', 'source changed');
+      }
       await this.dispose(source);
       this.registry.remove(source);
       await this.registry.flush();
       this.index.remove(source);
       this.privateStates.delete(source);
-      this.challengeTargets.delete(source);
       if (this.options.stateDirectory) {
         await rm(resolve(this.options.stateDirectory, source + '.json'), { force: true }).catch(() => {});
       }
@@ -1691,13 +1651,15 @@ export class SourceHost {
   async rollback(source: string) {
     const previous = this.registry.previous(source);
     if (!previous) throw new HostError('CONFIG', 'no previous plugin version');
-    return this.install(
-      source,
-      previous.packagePath,
-      previous.manifest,
-      sha256(await readFile(previous.packagePath)),
-      previous.origin,
-    );
+    // Match the SDK's projection for older select declarations. Installation still
+    // checks the registered digest and compares the entire inspected manifest.
+    const manifest = structuredClone(previous.manifest);
+    for (const setting of manifest.settings ?? []) {
+      if (setting.type === 'select' && setting.values === undefined && Array.isArray(setting.options)) {
+        setting.values = setting.options;
+      }
+    }
+    return this.install(source, previous.packagePath, manifest, previous.sha256, previous.origin);
   }
 
   async setEnabled(source: string, enabled: boolean) {
@@ -1772,6 +1734,10 @@ export class SourceHost {
           r.manifest.imageNetwork?.mode === 'browser' &&
           imageOrigin?.origin === target.origin &&
           hostAllowed(imageOrigin.hostname, r.manifest.domains);
+        const imageState = imageSession ? await this.privateState(source) : undefined;
+        const initial = imageState ? this.cookiesForBrowser(r.manifest, imageState) : [];
+        // 浏览器只返回图片源地址适用的 Cookie。其他域名或路径的缺失不等于用户退出。
+        const imageInitial = imageState && imageOrigin ? this.cookiesForBrowser(r.manifest, imageState, imageOrigin.href) : [];
         const result = await this.browserExecutor.request({
           source,
           manifest: r.manifest,
@@ -1779,22 +1745,25 @@ export class SourceHost {
             url,
             method: options.method ?? 'GET',
             headers,
+            // Browser video requests must start on the validated playback origin.
+            ...(!options.image && headers.origin ? { origin: headers.origin } : {}),
             responseType: 'base64',
             signal: options.signal,
             mode: 'browser',
           },
-          cookies: imageSession ? await this.browserCookies(source) : [],
+          cookies: initial,
           resource: true,
           image: options.image === true,
           session: resource?.session === true,
         });
-        if (imageSession && result.cookies) {
-          await this.syncBrowserCookies(r.manifest, await this.privateState(source), result.cookies);
-        }
+        if (options.signal?.aborted) throw runnerError(toAbortError(options.signal));
         await validateNetworkUrl(result.url, resource?.session || options.image ? undefined : domains);
         const bytes = Buffer.from(result.body, 'base64');
         if (options.image && result.status >= 200 && result.status < 300 && options.method !== 'HEAD') {
-          const decoded = decodeImage(bytes, r.manifest.imageDecrypt);
+          const decoded = decodeImage(bytes, r.manifest.imageDecrypt, url);
+          if (imageState && result.cookies && new URL(result.url).origin === imageOrigin?.origin) {
+            await this.syncBrowserCookies(r.manifest, imageState, result.cookies, imageInitial, options.signal);
+          }
           this.browserImageRoutes.add(routeKey);
           const outHeaders = new Headers(result.headers);
           outHeaders.set('content-type', decoded.mime);
@@ -1854,7 +1823,7 @@ export class SourceHost {
       }
       const bytes = Buffer.concat(parts);
       // Decode & decrypt once and return the ready-to-serve plaintext image (eliminates double AES decryption in MediaProxy)
-      const decoded = decodeImage(bytes, r.manifest.imageDecrypt);
+      const decoded = decodeImage(bytes, r.manifest.imageDecrypt, url);
       const outHeaders = new Headers(response.headers);
       outHeaders.set('content-type', decoded.mime);
       outHeaders.set('content-length', String(decoded.bytes.length));
@@ -1906,10 +1875,32 @@ export class SourceHost {
     await this.dispose(source);
   }
 
+  async clearSiteCookies(source: string) {
+    if (!this.registry.get(source)) throw new HostError('CONFIG', 'source not registered');
+    await this.dispose(source);
+    const action = this.mutation.then(() => this.withSourceExecution(source, {}, async () => {
+      const state = await this.privateState(source);
+      const previous = state.jar;
+      state.jar = new CookieJar();
+      try {
+        await this.persistState(source);
+      } catch (error) {
+        state.jar = previous;
+        throw error;
+      }
+    }));
+    this.mutation = action.catch(() => {});
+    return action;
+  }
+
   async browserCookies(source: string) {
     const record = this.registry.get(source);
     if (!record?.enabled) throw new HostError('CONFIG', 'source disabled');
-    const state = await this.privateState(source);
+    return this.cookiesForBrowser(record.manifest, await this.privateState(source));
+  }
+
+  /** 将同一时刻的有效本站 Cookie 转成浏览器使用的域名与期限格式。 */
+  private cookiesForBrowser(manifest: PluginManifest, state: PrivateSourceState, url?: string) {
     const cookies: Array<{
       name: string;
       value: string;
@@ -1920,9 +1911,9 @@ export class SourceHost {
       secure: boolean;
       sameSite?: 'Strict' | 'Lax' | 'None';
     }> = [];
-    for (const value of state.jar.serializeSync()!.cookies) {
-      const cookie = Cookie.fromJSON(value);
-      if (!cookie?.domain || !hostAllowed(cookie.domain, record.manifest.domains)) continue;
+    const entries = url ? state.jar.getCookiesSync(url) : state.jar.serializeSync()!.cookies.map(value => Cookie.fromJSON(value));
+    for (const cookie of entries) {
+      if (!cookie?.domain || !hostAllowed(cookie.domain, manifest.domains)) continue;
       const expires = cookie.expiryTime() ?? Infinity;
       if (expires <= Date.now()) continue;
       cookies.push({
@@ -1968,7 +1959,7 @@ export class SourceHost {
       try {
         return await entry.client.request(
           'reverseSearchResult',
-          { page, expectedManifest: record.manifest, stateSnapshot: { data: state.data, settings: state.settings } },
+          { page, expectedManifest: record.manifest, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) } },
           options.timeoutMs,
           signal,
         );
@@ -2057,7 +2048,7 @@ export class SourceHost {
               ...(input.keyword === undefined ? {} : { keyword: input.keyword }),
             },
             expectedManifest: manifest,
-            stateSnapshot: { data: state.data, settings: state.settings },
+            stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) },
           },
           options.timeoutMs,
           signal,
@@ -2101,9 +2092,14 @@ export class SourceHost {
         throw new HostError('CONFIG', 'source settings version conflict', { reason: 'SETTINGS_CONFLICT' });
       }
       await this.dispose(source);
+      const saved = structuredClone(settings);
+      const cookie = saved.siteCookieImport;
+      delete saved.siteCookieImport;
+      // Cookie 和设置在同一次持久化中生效。未填写导入框时保留现有分区。
       const next = {
         ...current,
-        settings: structuredClone(settings),
+        jar: cookie ? importCookieHeader(record.manifest,current.jar,cookie) : current.jar,
+        settings: saved,
         settingsVersion: current.settingsVersion + 1,
         settingsUpdatedAt: isDeepStrictEqual(current.settings, settings) ? current.settingsUpdatedAt : new Date().toISOString(),
       };
@@ -2196,7 +2192,7 @@ export class SourceHost {
         if (operation !== 'logout' && methods.status) {
           result = (await client.request(
             'account',
-            { operation: 'status', values: {}, stateSnapshot: { data: state.data, settings: state.settings }, expectedManifest: r.manifest },
+            { operation: 'status', values: {}, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) }, expectedManifest: r.manifest },
             options.timeoutMs,
             options.signal,
           )) as Record<string, unknown>;
@@ -2211,7 +2207,7 @@ export class SourceHost {
       } else {
         result = (await client.request(
           'account',
-          { operation, values, stateSnapshot: { data: state.data, settings: state.settings }, expectedManifest: r.manifest },
+          { operation, values, stateSnapshot: { data: state.data, settings: pluginSettings(state.settings) }, expectedManifest: r.manifest },
           options.timeoutMs,
           options.signal,
         )) as Record<string, unknown>;
@@ -2376,6 +2372,7 @@ export class SourceHost {
     };
     if (options.includeAccounts) {
       if (value.data !== undefined) next.data = structuredClone(value.data);
+      stripRetiredFields(source,next.data);
       if (value.settings !== undefined) {
         if (!value.settings || typeof value.settings !== 'object' || Array.isArray(value.settings)) {
           throw new HostError('CONFIG', 'invalid private settings');
@@ -2468,14 +2465,9 @@ export class SourceHost {
   }
 }
 
-function compatible(actual: string, required: string) {
-  const a = actual.split(/[.-]/).slice(0, 3).map(Number);
-  const r = required.split(/[.-]/).slice(0, 3).map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (a[i]! > r[i]!) return true;
-    if (a[i]! < r[i]!) return false;
-  }
-  return true;
+function compatible(actual: string, required: string, maximum?: string) {
+  return compareVersions(actual, required) >= 0 &&
+    (maximum === undefined || compareVersions(actual, maximum) < 0);
 }
 
 export const isCompatibleVersion = compatible;

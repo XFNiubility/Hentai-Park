@@ -1,23 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
-import { api } from '../api.js';
-import { navigateClick, searchSelectionQuery } from '../app/app-context.js';
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { domainOrder, keywordHistoryBuckets } from '@hentai-park/domain-model';
+import { request } from '../api.js';
+import { ActiveRoot, navigateClick } from '../app/app-context.js';
+import { useSearchSuggestions } from './search-suggestions.js';
+import { rememberLastSearch } from './recent-search.js';
+import { SuggestionList } from './suggestion-list.js';
 import { NavigationIcon } from '../browse-ui.js';
 import { t } from '../i18n.js';
-import { useSharedState } from '../native.js';
 import { usePreferences } from '../preferences.js';
-import { SearchTools } from '../search-tools.js';
+import {
+  // 提供手动识别和翻译，联想由本组合框处理。
+  SearchTools,
+  SearchToolActions,
+  // 仅在当前输入允许联网时请求联想。
+  useSearchInputPrivacy,
+} from '../search-tools.js';
 
-function looksResolvable(input: string): boolean {
-  const trimmed = input.trim();
-  if (!trimmed) return false;
-  return (
-    /^https?:\/\//i.test(trimmed) ||
-    /^(?:RJ|BJ|VJ)\d{5,10}$/i.test(trimmed) ||
-    /^[A-Z]{2,6}-\d{2,6}$/i.test(trimmed) ||
-    /^d_\d{5,10}$/i.test(trimmed) ||
-    /^\d{5,9}$/.test(trimmed)
-  );
-}
 
 export function SearchBox({
   navigate,
@@ -25,103 +23,124 @@ export function SearchBox({
   scope = 'all',
   source = '',
   view = 'grouped',
-  filters = '',
+  savedConditions,
+  historyCategory,
+  suggestionSources,
   onSearch,
+  scopeDescriptionId,
 }: {
   navigate: (to: string) => void;
   initial?: string;
+  scopeDescriptionId?: string;
   scope?: string;
   source?: string;
   view?: string;
-  filters?: string;
-  onSearch?: (query: string) => void;
+  savedConditions?: (term: string) => URLSearchParams;
+  historyCategory?: string;
+  suggestionSources?: string[];
+  onSearch: (query: string, keywords?: string[]) => void;
 }) {
-  const shared = useSharedState();
+  const { incognito, allowSuggestions, recordInput } = useSearchInputPrivacy();
   const prefs = usePreferences();
   const [value, setValue] = useState(initial);
+  useEffect(() => {
+    if (!incognito) return;
+    const clear = () => setValue('');
+    const events = ['hp:before-navigate', 'hp:app-locked', 'popstate', 'pagehide'];
+    for (const name of events) window.addEventListener(name, clear);
+    return () => { for (const name of events) window.removeEventListener(name, clear); };
+  }, [incognito]);
+  const appliedId = useId();
+  const toolsId = useId();
+  const suggestionsId = useId();
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsButton = useRef<HTMLButtonElement>(null);
+  const editingResults = initial.trim() !== '' && value.trim() !== initial.trim();
   const [composing, setComposing] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [suggestions, setSuggestions] = useState<Array<{ keyword: string; label: string; subtitle?: string }>>([]);
-  const [resolved, setResolved] = useState<Array<{ source: string; type: string; workId?: string; href?: string; url?: string }>>([]);
+  const active = useContext(ActiveRoot);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setValue(initial);
-  }, [initial, scope, source, view]);
+  }, [initial, scope, source]);
 
-  const historyItems = Array.isArray(prefs.settings.searchHistory)
-    ? (prefs.settings.searchHistory as unknown[]).filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
-    : [];
-
-  const recordHistory = (term: string) => {
-    const clean = term.trim();
-    if (!clean || shared.incognito) return;
-    const next = [clean, ...historyItems.filter((item) => item !== clean)].slice(0, 20);
-    void prefs.save({ searchHistory: next });
+  const [historyError, setHistoryError] = useState(false);
+  const inSearch = location.pathname === '/search';
+  useEffect(() => {
+    if (!inSearch || initial || !active || !history.state?.focusSearch) return;
+    const frame = requestAnimationFrame(() => {
+      const { focusSearch, ...state } = history.state ?? {};
+      if (!focusSearch || location.pathname !== '/search') return;
+      history.replaceState(state, '');
+      if (document.activeElement === document.body || document.activeElement?.id === 'page-content') {
+        wrapRef.current?.querySelector('input')?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [active, inSearch, source, initial]);
+  const category = historyCategory ?? (inSearch ? new URLSearchParams(location.search).get('category') ?? '' : '');
+  const bucket = source ? ['source',source] : domainOrder.includes(category) ? ['domain',category] : ['all'];
+  const buckets = useMemo(() => {
+    try { return keywordHistoryBuckets(prefs.settings.searchHistories, prefs.settings.searchHistory); }
+    catch { return undefined; } // Leave malformed legacy data alone; searching itself still works.
+  }, [prefs.settings.searchHistories,prefs.settings.searchHistory]);
+  const canRemember = incognito === false && prefs.ready && Boolean(buckets);
+  const historyItems = canRemember ? buckets?.[JSON.stringify(bucket)] ?? [] : [];
+  const privateMode = useRef(incognito);
+  privateMode.current = incognito;
+  const editHistory = async (operation: 'remember'|'remove'|'clear', word?: string) => {
+    if (incognito === true || (operation !== 'remember' && !canRemember)) return false;
+    setHistoryError(false);
     try {
-      sessionStorage.setItem('hp-last-search', JSON.stringify({ q: clean, scope, source, view, filters }));
-    } catch {
-      /* Optional sessionStorage */
-    }
+      const {saved} = await request<{saved:boolean}>('/api/v1/search/history/edit', {method:'POST',body:JSON.stringify({operation,word,bucket})});
+      return saved;
+    } catch { setHistoryError(true); return false; }
   };
 
-  const commitSearch = (queryValue: string) => {
+  const recordHistory = (term: string, target = source) => {
+    const clean = term.trim();
+    if (!clean || privateMode.current === true) return;
+    // A fast first submit may precede preference hydration. Only the server knows
+    // whether it is an ordinary search; never put an unconfirmed term on disk.
+    const route = inSearch ? new URLSearchParams(location.search) : undefined;
+    const conditions = target === source ? savedConditions?.(clean) : undefined;
+    rememberLastSearch(editHistory('remember', clean).then(saved => saved && privateMode.current === false), {
+      q: clean, scope: target === source ? scope : 'all', source: target,
+      view: target === source ? view : undefined,
+      sources: target ? undefined : suggestionSources,
+      category: !target ? route?.get('category') ?? undefined : undefined,
+      mediaKind: target === source ? route?.get('mediaKind') ?? undefined : undefined,
+      from: conditions?.get('from') ?? undefined, to: conditions?.get('to') ?? undefined,
+      filters: conditions ? conditions.get('filters') ?? '' : undefined,
+    });
+  };
+
+  const commitSearch = (queryValue: string, target = source) => {
     const clean = queryValue.trim();
-    recordHistory(clean);
+    recordHistory(clean, target);
     setFocused(false);
-    if (onSearch) onSearch(clean);
-    else {
-      navigate(
-        '/search?q=' +
-          encodeURIComponent(clean) +
-          '&scope=' +
-          encodeURIComponent(scope) +
-          '&source=' +
-          encodeURIComponent(source) +
-          '&view=' +
-          encodeURIComponent(view),
-      );
-    }
+    setToolsOpen(false);
+    if (target && target !== source) {
+      navigate('/search?' + new URLSearchParams({q: clean, scope: 'all', source: target}));
+    } else onSearch(clean);
   };
 
-  const effectiveSource =
-    source ||
-    (new URLSearchParams(window.location.search).getAll('sources').length === 1
-      ? new URLSearchParams(window.location.search).get('sources') ?? ''
-      : '');
+  const requested = inSearch ? new URLSearchParams(location.search).getAll('sources') : [];
+  const effectiveSource = source || (requested.length === 1 ? requested[0] : '');
+  const selected = suggestionSources ?? (requested.length ? requested : undefined);
+  const {suggestions, resolved} = useSearchSuggestions({
+    term: active && (!suggestionSources || suggestionSources.length > 0) && allowSuggestions && scope !== 'metadata' && !composing && focused && !/\s$/.test(value)
+      ? value.trim() : '',
+    source,
+    sources: selected && JSON.stringify(selected),
+    category: !suggestionSources && category ? category : undefined,
+    excluded: JSON.stringify(prefs.settings.aggregateExcluded),
+  });
 
   useEffect(() => {
-    if (composing || !focused) return;
-    const trimmed = value.trim();
-    if (!trimmed) {
-      setSuggestions([]);
-      setResolved([]);
-      return;
-    }
-    const abort = new AbortController();
-    const timer = setTimeout(() => {
-      void api
-        .suggestions(trimmed, effectiveSource || undefined, abort.signal)
-        .then((res) => {
-          if (!abort.signal.aborted) setSuggestions(res.items.slice(0, 12));
-        })
-        .catch(() => {});
-      if (looksResolvable(trimmed)) {
-        void api
-          .resolveSearch(trimmed, effectiveSource || undefined, abort.signal)
-          .then((res) => {
-            if (!abort.signal.aborted) setResolved(res.items.slice(0, 4));
-          })
-          .catch(() => {});
-      } else {
-        setResolved([]);
-      }
-    }, 200);
-    return () => {
-      clearTimeout(timer);
-      abort.abort();
-    };
-  }, [value, composing, focused, effectiveSource]);
+    if (!active) setFocused(false);
+  }, [active]);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -136,8 +155,46 @@ export function SearchBox({
   const showDropdown =
     focused && !composing && (resolved.length > 0 || suggestions.length > 0 || (!value.trim() && historyItems.length > 0));
 
+  const tools = {
+    keyword: composing ? '' : value,
+    source: effectiveSource,
+    navigate,
+    search: (keyword: string, keywords?: string[]) => {
+      recordHistory(keyword);
+      setFocused(false);
+      setToolsOpen(false);
+      onSearch(keyword, keywords);
+    },
+  };
+
   return (
-    <div ref={wrapRef} className="search-combobox-wrap">
+    <div ref={wrapRef} className="search-combobox-wrap"
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      }}
+      onKeyDown={event => {
+        if (composing || event.nativeEvent.isComposing) return;
+        const input = wrapRef.current?.querySelector('input');
+        if (showDropdown && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+          const options = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+            '.search-combobox-dropdown :is(a[href],button:not(:disabled))',
+          ));
+          if (!options.length) return;
+          event.preventDefault();
+          const index = options.indexOf(event.target as HTMLElement);
+          const next = index < 0 && event.key === 'ArrowUp' ? options.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1);
+          (options[next] ?? input)?.focus();
+        } else if (event.key === 'Escape' && showDropdown) {
+          event.preventDefault();
+          event.stopPropagation();
+          input?.focus();
+          setFocused(false);
+        } else if (!composing && event.key === 'Escape' && toolsOpen) {
+          event.preventDefault();
+          setToolsOpen(false);
+          toolsButton.current?.focus();
+        }
+      }}>
       <form
         className="search-box"
         role="search"
@@ -149,13 +206,19 @@ export function SearchBox({
       >
         <NavigationIcon name="/search" />
         <input
+          aria-controls={showDropdown ? suggestionsId : undefined}
+          aria-expanded={showDropdown}
+          aria-haspopup="dialog"
+          role="combobox"
           value={value}
-          onFocus={() => setFocused(true)}
+          onFocus={() => { setFocused(true); setToolsOpen(false); }}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => setValue(event.target.value)}
-          placeholder={t('搜索作品、标签或番号')}
+          onChange={(event) => { recordInput(); setFocused(true); setValue(event.target.value); }}
+          placeholder={source ? t('在此站点搜索') : t('搜索作品、标签或番号')}
           aria-label={t('搜索关键词')}
+          aria-describedby={[scopeDescriptionId, editingResults && appliedId].filter(Boolean).join(' ') || undefined}
+          enterKeyHint="search"
           autoComplete="off"
         />
         {value ? (
@@ -165,41 +228,36 @@ export function SearchBox({
             aria-label={t('清除输入')}
             onClick={() => {
               setValue('');
-              setSuggestions([]);
-              setResolved([]);
+              wrapRef.current?.querySelector('input')?.focus();
             }}
           >
             ×
           </button>
         ) : null}
+        {inSearch && (
+          <button type="button" className="chip ghost-button search-tools-toggle" ref={toolsButton}
+            aria-label={t('建议、链接解析与多语言搜索')} title={t('建议、链接解析与多语言搜索')}
+            aria-controls={toolsId} aria-expanded={toolsOpen}
+            onClick={() => { setFocused(false); setToolsOpen(open => !open); }}>
+            <NavigationIcon name="translate" />
+          </button>
+        )}
         <button className="primary-link" type="submit">
           {t('搜索')}
         </button>
-        <SearchTools
-          keyword={composing ? '' : value}
-          source={effectiveSource}
-          navigate={navigate}
-          search={(keyword, keywords) => {
-            recordHistory(keyword);
-            setFocused(false);
-            navigate(
-              '/search?q=' +
-                encodeURIComponent(keyword) +
-                '&scope=' +
-                encodeURIComponent(scope) +
-                '&source=' +
-                encodeURIComponent(source) +
-                '&filters=' +
-                encodeURIComponent(filters) +
-                (keywords ? '&keywords=' + encodeURIComponent(JSON.stringify(keywords)) : '') +
-                searchSelectionQuery(),
-            );
-          }}
-        />
+        {!inSearch && <SearchTools {...tools} />}
       </form>
+      {editingResults && <p className="applied-search" id={appliedId}>
+        {t('当前结果')} · <bdi>{initial}</bdi>
+      </p>}
+      {inSearch && <div id={toolsId} className="search-tools" hidden={!toolsOpen}>
+        <strong>{t('建议、链接解析与多语言搜索')}</strong>
+        {toolsOpen && <SearchToolActions {...tools} />}
+      </div>}
+      {historyError ? <p role="alert">{t('请求失败，请稍后重试。')}</p> : null}
 
       {showDropdown ? (
-        <div className="search-combobox-dropdown" role="listbox" aria-label={t('搜索建议')}>
+        <div id={suggestionsId} className="search-combobox-dropdown" role="dialog" aria-label={t('搜索建议')}>
           {resolved.map((item, idx) =>
             item.href ? (
               <a
@@ -220,44 +278,34 @@ export function SearchBox({
           )}
 
           {!value.trim() && historyItems.length > 0 ? (
-            <section>
+            <section onMouseDown={event => {
+              // WebKit can blur the input and close the dropdown before the history button receives its click.
+              if (event.button === 0 && event.target instanceof Element && event.target.closest('button')) {
+                event.preventDefault();
+              }
+            }}>
               <div className="section-header" style={{ marginBottom: 8 }}>
                 <small className="muted">{t('最近搜索')}</small>
                 <button
                   type="button"
                   className="chip ghost-button"
-                  onClick={() => void prefs.save({ searchHistory: [] })}
+                  onClick={() => void editHistory('clear')}
                 >
                   {t('清空')}
                 </button>
               </div>
               <div className="tag-row" style={{ margin: 0 }}>
                 {historyItems.map((term) => (
-                  <button key={term} type="button" className="chip" onClick={() => commitSearch(term)}>
-                    {term}
-                  </button>
+                  <span key={term} className="removable-chip">
+                    <button type="button" className="chip" onClick={() => commitSearch(term)}>{term}</button>
+                    <button type="button" className="chip" aria-label={t('删除')+' '+term} onClick={() => void editHistory('remove', term)}>×</button>
+                  </span>
                 ))}
               </div>
             </section>
           ) : null}
 
-          {suggestions.length > 0 ? (
-            <section>
-              {suggestions.map((item) => (
-                <button
-                  key={item.keyword + ':' + item.label}
-                  type="button"
-                  className="search-suggestion-item"
-                  onClick={() => commitSearch(item.keyword)}
-                >
-                  <strong>{item.label}</strong>
-                  {item.subtitle && item.subtitle !== item.label ? (
-                    <small className="muted">{item.subtitle}</small>
-                  ) : null}
-                </button>
-              ))}
-            </section>
-          ) : null}
+          {suggestions.length > 0 && <SuggestionList items={suggestions} choose={commitSearch} />}
         </div>
       ) : null}
     </div>

@@ -1,26 +1,26 @@
+# Standalone Compose v2. Edit the credential and port binding below
+# directly, or supply variables via the environment / an optional .env.
 services:
   web:
     image: ${WEB_IMAGE:-drdon1234/hentai-park:latest}
-    build:
-      context: ../..
-      dockerfile: clients/web/Dockerfile
-    init: true
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
-      WEB_SESSION_MODE: server
-      HOST: 0.0.0.0
-      PORT: '8787'
-      DATA_DIR: /data
-      DOWNLOAD_DIR: /data/downloads
-      WEB_HTTP_PROXY: ${WEB_HTTP_PROXY:-}
-      WEB_HTTP_PROXY_ALLOW_LOCAL: ${WEB_HTTP_PROXY_ALLOW_LOCAL:-false}
-      WEB_ALLOW_FAKE_IP: ${WEB_ALLOW_FAKE_IP:-false}
-      WEB_ALLOW_LOCAL_AI: ${WEB_ALLOW_LOCAL_AI:-false}
-      AUTH_TOKEN: ${AUTH_TOKEN:?Set a strong instance credential}
-      WEB_ALLOWED_ORIGIN: ${WEB_ALLOWED_ORIGIN:?Set the external HTTPS origin}
+      WEB_UPDATE_AGENT: ${WEB_UPDATE_AGENT:-0}
+      WEB_DATA_KEY_DIR: /var/lib/park-keys
+      # Required on first start (openssl rand -hex 32). Remove after setting a Web UI account.
+      AUTH_TOKEN: ${AUTH_TOKEN:-}
+      # Empty: direct HTTP via private IPs and localhost. Otherwise list exact origins separated by commas.
+      # For multiple origins use distinct hostnames and preserve Host and Origin at the proxy.
+      # For HTTPS only, keep the loopback binding.
+      WEB_ALLOWED_ORIGIN: ${WEB_ALLOWED_ORIGIN:-}
     ports:
-      - '127.0.0.1:${WEB_PORT:-8787}:8787'
+      # Trusted LAN only: replace 127.0.0.1 with the NAS IP or 0.0.0.0 (all IPv4 interfaces).
+      # HTTP is plaintext. Restrict access at the firewall.
+      - '${WEB_BIND_IP:-127.0.0.1}:${WEB_PORT:-8787}:8787'
     volumes:
       - park-data:/data
+      - park-keys:/var/lib/park-keys
 volumes:
   park-data:
+  park-keys:

@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { workCollectionResourceKey, subscriptionResourceKey, downloadTaskId } from '@hentai-park/domain-model';
 
 export const MIGRATION_VERSION = 16;
+// 原站移除的章节仍保留进度和文件，在线目录只列出当前可见条目。
+export const listedChapter = "COALESCE(json_extract(node_metadata_json, '$.absentFromDirectory'), 0) = 0";
 export const schemaSql = `
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS works (source TEXT NOT NULL, work_id TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, media_kind TEXT NOT NULL, category TEXT NOT NULL, source_category TEXT, summary TEXT, source_url TEXT NOT NULL, capability_json TEXT NOT NULL, source_version TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(source, work_id));
@@ -15,6 +17,7 @@ CREATE TABLE IF NOT EXISTS source_registry (source TEXT PRIMARY KEY, manifest_js
 CREATE TABLE IF NOT EXISTS source_settings (source TEXT PRIMARY KEY, settings_json TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(source) REFERENCES source_registry(source) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS source_accounts (source TEXT PRIMARY KEY, account_json TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(source) REFERENCES source_registry(source) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS content_translations (id TEXT PRIMARY KEY, translation TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS download_tasks (task_id TEXT PRIMARY KEY, source TEXT NOT NULL, work_id TEXT NOT NULL, chapter_id TEXT NOT NULL, variant TEXT NOT NULL, resource_key TEXT NOT NULL UNIQUE, idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL, completed_count INTEGER NOT NULL DEFAULT 0, total_count INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, speed REAL, failure_code TEXT, retry_count INTEGER NOT NULL DEFAULT 0, recoverable INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, UNIQUE(source, work_id, chapter_id, variant));
 CREATE TABLE IF NOT EXISTS download_files (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, resource_key TEXT NOT NULL UNIQUE, path TEXT, status TEXT NOT NULL DEFAULT 'pending', bytes INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(task_id) REFERENCES download_tasks(task_id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS deletion_intents (intent_id TEXT PRIMARY KEY, resource_key TEXT NOT NULL UNIQUE, task_id TEXT, status TEXT NOT NULL DEFAULT 'pending', requested_at TEXT NOT NULL, completed_at TEXT, FOREIGN KEY(task_id) REFERENCES download_tasks(task_id) ON DELETE SET NULL);
@@ -162,6 +165,23 @@ export class AppDatabase {
               (SELECT revision FROM tavern_edits WHERE asset_id=NEW.asset_id ORDER BY updated_at DESC,rowid DESC LIMIT 8);
           END;`);
         this.db.prepare('INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(?,?)').run(16,new Date().toISOString());
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS game_download_files(id TEXT PRIMARY KEY,filename TEXT NOT NULL,bytes INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS game_transfers(
+          id TEXT PRIMARY KEY, source TEXT NOT NULL, work TEXT NOT NULL, title TEXT NOT NULL, resource TEXT NOT NULL,
+          channel TEXT NOT NULL, filename TEXT NOT NULL, extraction_code TEXT NOT NULL, archive_password TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('running','completed','cancelled','failed')),
+          bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, file_id TEXT,
+          UNIQUE(source,work,resource,channel)
+        );
+      `);
+      // Older clients read the same volume and select their known work fields.
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('download_tasks') WHERE name='line_key'").get()) {
+        this.db.exec('ALTER TABLE download_tasks ADD COLUMN line_key TEXT');
+      }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('works') WHERE name='reader_mode'").get()) {
+        this.db.exec("ALTER TABLE works ADD COLUMN reader_mode TEXT CHECK(reader_mode IN ('vertical','leftToRight','rightToLeft'))");
       }
       this.db.exec(`PRAGMA user_version=${MIGRATION_VERSION}; COMMIT`);
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }

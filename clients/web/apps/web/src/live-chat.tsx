@@ -1,3 +1,4 @@
+import { uuid } from './uuid.js';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { request } from './api.js';
@@ -8,16 +9,47 @@ import { usePreferences } from './preferences.js';
 type ChatMessage = { id: string; text: string; author: string; time: number };
 type ScheduledDanmaku = ChatMessage & { received: number; lane: number };
 
-const LANE_COUNT = 8;
+const TRAVEL_MS = 8000;
 
 export function LiveChat({ source, workId }: { source: string; workId: string }) {
   const prefs = usePreferences();
+  const [active, setActive] = useState(false);
   const [overlay, setOverlay] = useState(true);
   const [recent, setRecent] = useState<ScheduledDanmaku[]>([]);
   const [fsElement, setFsElement] = useState<Element | null>(() =>
     typeof document !== 'undefined' ? document.fullscreenElement : null,
   );
-  const laneFreeAt = useRef<number[]>(Array.from({ length: LANE_COUNT }, () => 0));
+  const section = useRef<HTMLElement>(null);
+  const layer = useRef<HTMLDivElement>(null);
+  const laneFreeAt = useRef<number[]>([]);
+  const area = String(prefs.settings.danmakuArea);
+  const [hostTarget, setHostTarget] = useState<Element | null>(null);
+
+  // Bind to this reader only. Quality changes can temporarily remove its surface.
+  useEffect(() => {
+    const owner = section.current?.closest('.live-tools')?.parentElement;
+    if (!owner) return;
+    const attach = () => {
+      const surface = owner.querySelector('.media-surface[data-live="true"]');
+      setHostTarget(!fsElement || fsElement === surface ? surface : null);
+    };
+    attach();
+    const observer = new MutationObserver(attach);
+    observer.observe(owner, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [fsElement]);
+
+  useEffect(() => {
+    const reset = () => {
+      laneFreeAt.current = [];
+      setRecent([]);
+    };
+    reset();
+    if (!layer.current) return;
+    const resize = new ResizeObserver(reset);
+    resize.observe(layer.current);
+    return () => resize.disconnect();
+  }, [hostTarget, area, active, overlay, source, workId]);
 
   useEffect(() => {
     const onFs = () => setFsElement(document.fullscreenElement);
@@ -29,30 +61,25 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
     };
   }, []);
 
-  const [active, setActive] = useState(false);
   const [status, setStatus] = useState('idle');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [error, setError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
 
-  const allocateLane = (textLen: number): number => {
+  const allocateLane = () => {
+    const host = layer.current;
+    if (!host || !host.clientHeight) return -1;
+    const line = parseFloat(getComputedStyle(host).lineHeight);
+    const count = Math.max(1, Math.floor(host.clientHeight / line));
     const now = Date.now();
-    let bestLane = 0;
-    let earliest = Infinity;
-    for (let i = 0; i < LANE_COUNT; i++) {
-      const freeAt = laneFreeAt.current[i]!;
-      if (freeAt <= now) {
-        bestLane = i;
-        break;
-      }
-      if (freeAt < earliest) {
-        earliest = freeAt;
-        bestLane = i;
-      }
+    for (let lane = 0; lane < count; lane++) {
+      if ((laneFreeAt.current[lane] ?? 0) > now) continue;
+      // Keep one message per lane. Overflow remains available in the chat log.
+      laneFreeAt.current[lane] = now + TRAVEL_MS;
+      return lane;
     }
-    laneFreeAt.current[bestLane] = Math.max(now, laneFreeAt.current[bestLane]!) + Math.min(3500, 1200 + textLen * 45);
-    return bestLane;
+    return -1;
   };
 
   useEffect(() => {
@@ -71,13 +98,13 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
         chatId = undefined;
         void request('/api/v1/live-chat/' + encodeURIComponent(id), {
           method: 'DELETE',
-          body: JSON.stringify({ requestKey: crypto.randomUUID() }),
+          body: JSON.stringify({ requestKey: uuid() }),
         }).catch(() => {});
       }
     };
     void request<{ chatId: string; eventsUrl: string }>(
       '/api/v1/live/' + encodeURIComponent(source) + '/' + encodeURIComponent(workId) + '/chat',
-      { method: 'POST', body: JSON.stringify({ requestKey: crypto.randomUUID() }), signal: abort.signal },
+      { method: 'POST', body: JSON.stringify({ requestKey: uuid() }), signal: abort.signal },
     )
       .then((result) => {
         chatId = result.chatId;
@@ -119,9 +146,9 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
             ) {
               return;
             }
-            const lane = allocateLane(data.text.length);
+            const lane = allocateLane();
             setMessages((current) => [...current, data].slice(-150));
-            setRecent((current) => [...current, { ...data, received: Date.now(), lane }].slice(-28));
+            if (lane >= 0) setRecent((current) => [...current, { ...data, received: Date.now(), lane }].slice(-28));
           } catch {
             /* ignore */
           }
@@ -151,33 +178,28 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
     if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [messages]);
 
-  const hostTarget =
-    (fsElement && fsElement.tagName !== 'VIDEO' ? fsElement : null) ??
-    document.querySelector('.media-picture') ??
-    document.querySelector('.reader-canvas');
-  const area = String(prefs.settings.danmakuArea);
-  const height = area === 'topQuarter' ? '25%' : area === 'full' ? '100%' : '50%';
-
   return (
-    <section className="settings-panel" aria-labelledby="live-chat-heading">
+    <section ref={section} className="settings-panel" aria-labelledby="live-chat-heading">
       {active && overlay && hostTarget
         ? createPortal(
-            <div className="danmaku-overlay" aria-hidden="true" style={{ height, top: area === 'bottomHalf' ? '50%' : 0 }}>
+            <div className="danmaku-stage" aria-hidden="true">
+              <div ref={layer} className="danmaku-overlay" data-area={area}>
               {recent.map((message) => (
-                <span key={message.id + ':' + message.received} style={{ top: message.lane * 12 + '%' }}>
+                <span key={message.id + ':' + message.received} dir="auto" style={{ top: message.lane * 1.6 + 'em', animationDuration: TRAVEL_MS+'ms' }}>
                   {message.text}
                 </span>
               ))}
+              </div>
             </div>,
             hostTarget,
           )
         : null}
+      <h2 id="live-chat-heading">{t('直播聊天')}</h2>
       <label>
         <input type="checkbox" checked={overlay} onChange={(event) => setOverlay(event.target.checked)} />
         {t('显示弹幕')}
       </label>
       <PreferenceFields keys={['danmakuArea']} settings={prefs.settings} onChange={(patch) => void prefs.save(patch)} />
-      <h2 id="live-chat-heading">{t('直播聊天')}</h2>
       <p role="status">
         {status === 'connected'
           ? t('已连接直播间聊天')
@@ -199,7 +221,7 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
         >
           {active && status !== 'closed' ? t('停止聊天连接') : status === 'closed' ? t('重新连接聊天') : t('连接直播聊天')}
         </button>
-        <button className="chip" disabled={!messages.length} onClick={() => setMessages([])}>
+        <button className="chip" disabled={!messages.length} onClick={() => { setMessages([]); setRecent([]); laneFreeAt.current=[]; }}>
           {t('清空显示')}
         </button>
         <label>

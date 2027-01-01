@@ -44,15 +44,15 @@
 
   Park.register({
     i18n: {
-      "zh-Hant": {"3D漫画": "3D 漫畫", "AI图集": "AI 圖集", "CG画集": "CG 畫集", "今年": "今年", "单行本": "單行本", "单行本（日文）": "單行本（日文）", "单行本（汉化）": "單行本（漢化）", "单行本（英文）": "單行本（英文）", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "可搜尋作品名、作者；支援 tag:標籤 和 WNACG 編號直達", "同人志（日文）": "同人誌（日文）", "同人志（汉化）": "同人誌（漢化）", "同人志（英文）": "同人誌（英文）", "汉化漫画与图集，支持多话合集和自动切换线路": "漢化漫畫與圖集，支援多話合集和自動切換線路", "短篇（日文）": "短篇（日文）", "短篇（汉化）": "短篇（漢化）", "短篇（英文）": "短篇（英文）", "绅士漫画": "紳士漫畫", "韩漫合集": "韓漫合集"},
-      "ja": {"3D漫画": "3D 漫画", "AI图集": "AI 画集", "CG画集": "CG 画集", "今年": "今年", "单行本": "単行本", "单行本（日文）": "単行本（日本語）", "单行本（汉化）": "単行本（中国語翻訳）", "单行本（英文）": "単行本（英語）", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "作品名・作者で検索できます。tag:タグ によるタグ検索や WNACG ID による直接表示にも対応", "同人志（日文）": "同人誌（日本語）", "同人志（汉化）": "同人誌（中国語翻訳）", "同人志（英文）": "同人誌（英語）", "汉化漫画与图集，支持多话合集和自动切换线路": "中国語翻訳の漫画や画集。複数話をまとめた作品と接続先の自動切り替えに対応", "短篇（日文）": "短編（日本語）", "短篇（汉化）": "短編（中国語翻訳）", "短篇（英文）": "短編（英語）", "绅士漫画": "紳士漫画", "韩漫合集": "韓国漫画集"},
-      "ko": {"3D漫画": "3D 만화", "AI图集": "AI 이미지 모음", "CG画集": "CG 화집", "今年": "올해", "单行本": "단행본", "单行本（日文）": "단행본 (일본어)", "单行本（汉化）": "단행본 (중국어 번역)", "单行本（英文）": "단행본 (영어)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "제목이나 작가로 검색할 수 있습니다. tag:태그 검색과 WNACG ID로 작품 바로 열기도 지원합니다", "同人志（日文）": "동인지 (일본어)", "同人志（汉化）": "동인지 (중국어 번역)", "同人志（英文）": "동인지 (영어)", "汉化漫画与图集，支持多话合集和自动切换线路": "중국어 번역 만화와 화보를 제공하며, 여러 화 모음과 자동 서버 전환을 지원합니다", "短篇（日文）": "단편 (일본어)", "短篇（汉化）": "단편 (중국어 번역)", "短篇（英文）": "단편 (영어)", "绅士漫画": "WNACG", "韩漫合集": "한국 만화 모음"},
-      "en": {"3D漫画": "3D comics", "AI图集": "AI galleries", "CG画集": "CG art collections", "今年": "This year", "单行本": "Manga volumes", "单行本（日文）": "Manga volumes (Japanese)", "单行本（汉化）": "Manga volumes (Chinese-translated)", "单行本（英文）": "Manga volumes (English)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "Search by title or author; use tag:keyword for tags or a WNACG ID to open a work directly", "同人志（日文）": "Doujinshi (Japanese)", "同人志（汉化）": "Doujinshi (Chinese-translated)", "同人志（英文）": "Doujinshi (English)", "汉化漫画与图集，支持多话合集和自动切换线路": "Chinese-translated comics and galleries, with multi-chapter collections and automatic server switching", "短篇（日文）": "One-shots (Japanese)", "短篇（汉化）": "One-shots (Chinese-translated)", "短篇（英文）": "One-shots (English)", "绅士漫画": "WNACG", "韩漫合集": "Manhwa collections"},
-      "es": {"3D漫画": "Cómics 3D", "AI图集": "Galerías de IA", "CG画集": "Colecciones de arte CG", "今年": "Este año", "单行本": "Tomos de manga", "单行本（日文）": "Tomos de manga (japonés)", "单行本（汉化）": "Tomos de manga (traducidos al chino)", "单行本（英文）": "Tomos de manga (inglés)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "Busca por título o autor; usa tag:etiqueta para buscar etiquetas o un ID de WNACG para abrir una obra directamente", "同人志（日文）": "Doujinshi (japonés)", "同人志（汉化）": "Doujinshi (traducidos al chino)", "同人志（英文）": "Doujinshi (inglés)", "汉化漫画与图集，支持多话合集和自动切换线路": "Cómics traducidos al chino y galerías, con colecciones de varios capítulos y cambio automático de servidor", "短篇（日文）": "Historias cortas (japonés)", "短篇（汉化）": "Historias cortas (traducidas al chino)", "短篇（英文）": "Historias cortas (inglés)", "绅士漫画": "WNACG", "韩漫合集": "Colecciones de manhwa"},
-      "ru": {"3D漫画": "3D-комиксы", "AI图集": "Галереи ИИ", "CG画集": "Сборники CG-иллюстраций", "今年": "В этом году", "单行本": "Тома манги", "单行本（日文）": "Тома манги (японский)", "单行本（汉化）": "Тома манги (перевод на китайский)", "单行本（英文）": "Тома манги (английский)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "Ищите по названию или автору; используйте tag:тег для поиска по тегу или ID WNACG для прямого открытия произведения", "同人志（日文）": "Додзинси (японский)", "同人志（汉化）": "Додзинси (перевод на китайский)", "同人志（英文）": "Додзинси (английский)", "汉化漫画与图集，支持多话合集和自动切换线路": "Комиксы в переводе на китайский и галереи, сборники из нескольких глав и автоматическое переключение серверов", "短篇（日文）": "Короткие истории (японский)", "短篇（汉化）": "Короткие истории (перевод на китайский)", "短篇（英文）": "Короткие истории (английский)", "绅士漫画": "WNACG", "韩漫合集": "Сборники манхвы"},
-      "ar": {"3D漫画": "قصص مصورة ثلاثية الأبعاد", "AI图集": "معارض صور بالذكاء الاصطناعي", "CG画集": "مجموعات رسومات CG", "今年": "هذا العام", "单行本": "مجلدات مانغا", "单行本（日文）": "مجلدات مانغا (اليابانية)", "单行本（汉化）": "مجلدات مانغا (مترجمة إلى الصينية)", "单行本（英文）": "مجلدات مانغا (الإنجليزية)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达": "ابحث بالعنوان أو المؤلف؛ استخدم tag:وسم للبحث بالوسوم أو معرّف WNACG لفتح العمل مباشرة", "同人志（日文）": "دوجينشي (اليابانية)", "同人志（汉化）": "دوجينشي (مترجم إلى الصينية)", "同人志（英文）": "دوجينشي (الإنجليزية)", "汉化漫画与图集，支持多话合集和自动切换线路": "قصص مصورة مترجمة إلى الصينية ومعارض صور، مع مجموعات متعددة الفصول وتبديل تلقائي للخوادم", "短篇（日文）": "قصص قصيرة (اليابانية)", "短篇（汉化）": "قصص قصيرة (مترجمة إلى الصينية)", "短篇（英文）": "قصص قصيرة (الإنجليزية)", "绅士漫画": "WNACG", "韩漫合集": "مجموعات مانهوا"},
+      "zh-Hant": {"3D漫画": "3D 漫畫", "AI图集": "AI 圖集", "CG画集": "CG 畫集", "今年": "今年", "单行本": "單行本", "单行本（日文）": "單行本（日文）", "单行本（汉化）": "單行本（漢化）", "单行本（英文）": "單行本（英文）", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "可搜尋作品名、作者；支援 tag:標籤 和 WNACG 編號直達。輸入 tag:全彩 tag:原創 可同時比對兩個標籤。", "同人志（日文）": "同人誌（日文）", "同人志（汉化）": "同人誌（漢化）", "同人志（英文）": "同人誌（英文）", "汉化漫画与图集，支持多话合集和自动切换线路": "漢化漫畫與圖集，支援多話合集和自動切換線路", "短篇（日文）": "短篇（日文）", "短篇（汉化）": "短篇（漢化）", "短篇（英文）": "短篇（英文）", "绅士漫画": "紳士漫畫", "韩漫合集": "韓漫合集"},
+      "ja": {"3D漫画": "3D 漫画", "AI图集": "AI 画集", "CG画集": "CG 画集", "今年": "今年", "单行本": "単行本", "单行本（日文）": "単行本（日本語）", "单行本（汉化）": "単行本（中国語翻訳）", "单行本（英文）": "単行本（英語）", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "作品名・作者で検索できます。tag:タグ によるタグ検索や WNACG ID による直接表示にも対応。tag:全彩 tag:原創 と入力すると両方のタグに一致します。", "同人志（日文）": "同人誌（日本語）", "同人志（汉化）": "同人誌（中国語翻訳）", "同人志（英文）": "同人誌（英語）", "汉化漫画与图集，支持多话合集和自动切换线路": "中国語翻訳の漫画や画集。複数話をまとめた作品と接続先の自動切り替えに対応", "短篇（日文）": "短編（日本語）", "短篇（汉化）": "短編（中国語翻訳）", "短篇（英文）": "短編（英語）", "绅士漫画": "紳士漫画", "韩漫合集": "韓国漫画集"},
+      "ko": {"3D漫画": "3D 만화", "AI图集": "AI 이미지 모음", "CG画集": "CG 화집", "今年": "올해", "单行本": "단행본", "单行本（日文）": "단행본 (일본어)", "单行本（汉化）": "단행본 (중국어 번역)", "单行本（英文）": "단행본 (영어)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "제목이나 작가로 검색할 수 있습니다. tag:태그 검색과 WNACG ID로 작품 바로 열기도 지원합니다. tag:全彩 tag:原創을 입력하면 두 태그를 모두 검색합니다.", "同人志（日文）": "동인지 (일본어)", "同人志（汉化）": "동인지 (중국어 번역)", "同人志（英文）": "동인지 (영어)", "汉化漫画与图集，支持多话合集和自动切换线路": "중국어 번역 만화와 화보를 제공하며, 여러 화 모음과 자동 서버 전환을 지원합니다", "短篇（日文）": "단편 (일본어)", "短篇（汉化）": "단편 (중국어 번역)", "短篇（英文）": "단편 (영어)", "绅士漫画": "WNACG", "韩漫合集": "한국 만화 모음"},
+      "en": {"3D漫画": "3D comics", "AI图集": "AI galleries", "CG画集": "CG art collections", "今年": "This year", "单行本": "Manga volumes", "单行本（日文）": "Manga volumes (Japanese)", "单行本（汉化）": "Manga volumes (Chinese-translated)", "单行本（英文）": "Manga volumes (English)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "Search by title or author; use tag:keyword for tags or a WNACG ID to open a work directly. Enter tag:全彩 tag:原創 to match both tags.", "同人志（日文）": "Doujinshi (Japanese)", "同人志（汉化）": "Doujinshi (Chinese-translated)", "同人志（英文）": "Doujinshi (English)", "汉化漫画与图集，支持多话合集和自动切换线路": "Chinese-translated comics and galleries, with multi-chapter collections and automatic server switching", "短篇（日文）": "One-shots (Japanese)", "短篇（汉化）": "One-shots (Chinese-translated)", "短篇（英文）": "One-shots (English)", "绅士漫画": "WNACG", "韩漫合集": "Manhwa collections"},
+      "es": {"3D漫画": "Cómics 3D", "AI图集": "Galerías de IA", "CG画集": "Colecciones de arte CG", "今年": "Este año", "单行本": "Tomos de manga", "单行本（日文）": "Tomos de manga (japonés)", "单行本（汉化）": "Tomos de manga (traducidos al chino)", "单行本（英文）": "Tomos de manga (inglés)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "Busca por título o autor; usa tag:etiqueta para buscar etiquetas o un ID de WNACG para abrir una obra directamente. Escribe tag:全彩 tag:原創 para exigir ambas etiquetas.", "同人志（日文）": "Doujinshi (japonés)", "同人志（汉化）": "Doujinshi (traducidos al chino)", "同人志（英文）": "Doujinshi (inglés)", "汉化漫画与图集，支持多话合集和自动切换线路": "Cómics traducidos al chino y galerías, con colecciones de varios capítulos y cambio automático de servidor", "短篇（日文）": "Historias cortas (japonés)", "短篇（汉化）": "Historias cortas (traducidas al chino)", "短篇（英文）": "Historias cortas (inglés)", "绅士漫画": "WNACG", "韩漫合集": "Colecciones de manhwa"},
+      "ru": {"3D漫画": "3D-комиксы", "AI图集": "Галереи ИИ", "CG画集": "Сборники CG-иллюстраций", "今年": "В этом году", "单行本": "Тома манги", "单行本（日文）": "Тома манги (японский)", "单行本（汉化）": "Тома манги (перевод на китайский)", "单行本（英文）": "Тома манги (английский)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "Ищите по названию или автору; используйте tag:тег для поиска по тегу или ID WNACG для прямого открытия произведения. Введите tag:全彩 tag:原創 для поиска по обоим тегам.", "同人志（日文）": "Додзинси (японский)", "同人志（汉化）": "Додзинси (перевод на китайский)", "同人志（英文）": "Додзинси (английский)", "汉化漫画与图集，支持多话合集和自动切换线路": "Комиксы в переводе на китайский и галереи, сборники из нескольких глав и автоматическое переключение серверов", "短篇（日文）": "Короткие истории (японский)", "短篇（汉化）": "Короткие истории (перевод на китайский)", "短篇（英文）": "Короткие истории (английский)", "绅士漫画": "WNACG", "韩漫合集": "Сборники манхвы"},
+      "ar": {"3D漫画": "قصص مصورة ثلاثية الأبعاد", "AI图集": "معارض صور بالذكاء الاصطناعي", "CG画集": "مجموعات رسومات CG", "今年": "هذا العام", "单行本": "مجلدات مانغا", "单行本（日文）": "مجلدات مانغا (اليابانية)", "单行本（汉化）": "مجلدات مانغا (مترجمة إلى الصينية)", "单行本（英文）": "مجلدات مانغا (الإنجليزية)", "可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。": "ابحث بالعنوان أو المؤلف؛ استخدم tag:وسم للبحث بالوسوم أو معرّف WNACG لفتح العمل مباشرة. اكتب ‎tag:全彩 tag:原創‎ لمطابقة الوسمين.", "同人志（日文）": "دوجينشي (اليابانية)", "同人志（汉化）": "دوجينشي (مترجم إلى الصينية)", "同人志（英文）": "دوجينشي (الإنجليزية)", "汉化漫画与图集，支持多话合集和自动切换线路": "قصص مصورة مترجمة إلى الصينية ومعارض صور، مع مجموعات متعددة الفصول وتبديل تلقائي للخوادم", "短篇（日文）": "قصص قصيرة (اليابانية)", "短篇（汉化）": "قصص قصيرة (مترجمة إلى الصينية)", "短篇（英文）": "قصص قصيرة (الإنجليزية)", "绅士漫画": "WNACG", "韩漫合集": "مجموعات مانهوا"},
     },
-    key: 'wnacg', name: '绅士漫画', version: '0.0.8', minAppVersion: '0.9.2', type: 'comic', category: 'doujin', color: '#E86F9C',
+    key: 'wnacg', name: '绅士漫画', version: '0.0.12', minAppVersion: '0.9.2', type: 'comic', category: 'doujin', color: '#E86F9C',
     description: '汉化漫画与图集，支持多话合集和自动切换线路',
     homepage: 'https://www.wnacg.com', language: 'multi',
     domains: ['wnacg.com', 'wnacg.ru', 'wn001.cfd', 'wn002.cfd', 'wn10.cfd', 'wnacg01.link', 'wnacg02.link'],
@@ -73,9 +73,9 @@
       { key: 'ranking', label: '排行榜', options: [{ key: 'period', label: '周期', default: 'week', values: [
         { value: 'day', label: '今日' }, { value: 'week', label: '本周' }, { value: 'month', label: '本月' }, { value: 'year', label: '今年' },
       ] }] },
-      { key: 'category', label: '分类', options: [{ key: 'category', label: '分类', default: '1', values: CATEGORIES }] },
+      { key: 'category', label: '分类', directory: {option: 'category', mode: 'page'}, options: [{ key: 'category', label: '分类', default: '1', values: CATEGORIES }] },
     ],
-    searchHint: '可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达',
+    searchHint: '可搜索作品名、作者；支持 tag:标签 和 WNACG 编号直达。输入 tag:全彩 tag:原創 可同时匹配两个标签。',
     searchFilters: [{ key: 'sort', label: '排序', default: 'create_time_DESC', values: [
       { value: 'create_time_DESC', label: '最新' }, { value: 'heat_day_DESC', label: '今日热门' },
       { value: 'heat_week_DESC', label: '本周热门' }, { value: 'heat_month_DESC', label: '本月热门' }, { value: 'heat_year_DESC', label: '今年' },
@@ -189,12 +189,16 @@
       const query = keyword.trim();
       if (!query) return this.feed('latest', { page, cursor });
       let path;
-      if (/^tag:/i.test(query)) {
+      const terms = query.split(/\s+/);
+      const sort = this.searchFilters[0].values.some((v) => v.value === filters.sort) ? filters.sort : 'create_time_DESC';
+      if (terms.length > 1 && terms.every(term => /^tag:[^\s,"，]+$/iu.test(term))) {
+        const names = terms.map(term => term.slice(4)).join(',');
+        path = `/search/index.php?q=*&f=_all&s=${sort}&syn=yes&tag=${encodeURIComponent(names)}&p=${page}`;
+      } else if (/^tag:/i.test(query)) {
         const tag = query.slice(4).trim().replace(/^"(.*)"$/, '$1');
         if (!tag) return { items: [], page, hasNext: false };
         path = `/albums-index-page-${page}-tag-${encodeURIComponent(tag)}.html`;
       } else {
-        const sort = this.searchFilters[0].values.some((v) => v.value === filters.sort) ? filters.sort : 'create_time_DESC';
         path = `/search/?q=${encodeURIComponent(query)}&f=_all&s=${sort}&syn=yes&p=${page}`;
       }
       const { doc, origin } = await this.document(cursor && page > 1 ? cursor : path);
@@ -267,7 +271,10 @@
         chapters = [...collected.values()];
         if (totalChapters && chapters.length !== totalChapters) throw error();
       }
-      const tags = [...doc.querySelectorAll('.addtags a.tagshow[href]')].map((a) => ({ name: text(a), keyword: `tag:${text(a)}` }));
+      const tags = [...doc.querySelectorAll('.addtags a.tagshow[href]')].map((a) => {
+        const name = text(a), keyword = 'tag:' + name;
+        return { name, keyword, searchTerm: /^[^\s,"，]+$/u.test(name) ? keyword : undefined };
+      });
       const thumbnails = chapters ? [] : this.thumbs(doc, origin);
       if (thumbnails.length) this.thumbSizes.set(id, thumbnails.length);
       return {
@@ -286,6 +293,83 @@
       // The host counts additional thumbnail pages from 1; the website starts at 1.
       const { doc, origin } = await this.document(`/photos-index-page-${page + 1}-aid-${id}.html`);
       return { thumbnails: this.thumbs(doc, origin, page * (this.thumbSizes.get(id) || 12)), ...pageInfo(doc, origin, page + 1) };
+    },
+
+    // The desktop single-page reader lists the actual photo IDs in reading order.
+    // They need not be consecutive, even in a single album.
+    async photoIds(id, count) {
+      const first = await this.request(`/photos-index-aid-${id}.html`, (html) => {
+        const doc = Park.html.parse(html);
+        if (!doc.querySelector(`a[href="/photos-slide-aid-${id}.html"]`)) throw missing();
+        const href = doc.querySelector('.pic_box a[href*="photos-view-id-"]')?.getAttribute('href');
+        const pid = /^\/photos-view-id-(\d+)\.html$/.exec(href || '')?.[1];
+        if (!pid) throw error();
+        return pid;
+      });
+      return this.request(`/photos-view-id-${first}.html`, (html) => {
+        const doc = Park.html.parse(html);
+        const ids = [...doc.querySelectorAll('select.pageselect option')].map((option) => option.getAttribute('value'));
+        if (ids.length !== count || ids[0] !== first || new Set(ids).size !== count ||
+            !ids.every((pid) => /^\d+$/.test(pid)) || !doc.querySelector(`a[href="/photos-index-aid-${id}.html"]`)) throw error();
+        return ids;
+      });
+    },
+
+    async photo(id, pid) {
+      return this.request(`/photos-view-id-${pid}.html`, (html, origin) => {
+        const doc = Park.html.parse(html);
+        const hasAlbum = Boolean(doc.querySelector(`a[href="/photos-index-aid-${id}.html"]`));
+        const hasPid = Boolean(
+          doc.querySelector(`input[name="pid"][value="${pid}"]`) ||
+          doc.querySelector(`select.pageselect option[value="${pid}"][selected]`) ||
+          doc.querySelector(`select.pageselect option[value="${pid}"]`)
+        );
+        if (!hasAlbum || !hasPid) throw missing();
+        const url = imageUrl(doc.querySelector('#picarea')?.getAttribute('src'), origin);
+        if (!url) throw error();
+        return { url, headers: { Referer: origin + '/' } };
+      });
+    },
+
+    decodeEncryptedPages(data, origin, baseLen) {
+      if (!data || !data.h_sig || !Array.isArray(data.p_enc) || !data.p_enc.length) return [];
+      const fnv32 = (s) => {
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 16777619) >>> 0;
+        }
+        return h >>> 0;
+      };
+      const host = new URL(origin).hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+      const saltA = String.fromCharCode(114, 77, 57, 35, 107, 76, 50, 36, 118, 80, 55, 33, 113, 88, 52);
+      const saltB = String.fromCharCode(119, 78, 53, 64, 99, 71, 56, 94, 116, 66, 51, 38, 122, 72, 54);
+      const curSig = (fnv32(`${host}|${saltB}`) >>> 0).toString(16).padStart(8, '0');
+      if (curSig !== String(data.h_sig)) return [];
+      const k1 = fnv32(`${host}|${saltA}`);
+      const hMap = Array.isArray(data.h_map) ? data.h_map : [];
+      const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+      return data.p_enc.map((pair, j) => {
+        const hIdx = Array.isArray(pair) ? (pair[0] | 0) : 0;
+        const b64 = Array.isArray(pair) ? String(pair[1] || '') : '';
+        if (!b64) return '';
+        try {
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          let x = (k1 ^ (Math.imul((baseLen + j) | 0, 2654435761) >>> 0)) >>> 0;
+          if (x === 0) x = 0x9E3779B9;
+          for (let i = 0; i < bin.length; i++) {
+            x = (x ^ ((x << 13) >>> 0)) >>> 0;
+            x = (x ^ (x >>> 17)) >>> 0;
+            x = (x ^ ((x << 5) >>> 0)) >>> 0;
+            bytes[i] = (bin.charCodeAt(i) ^ (x & 255)) & 255;
+          }
+          const path = decoder ? decoder.decode(bytes) : String.fromCharCode(...bytes);
+          return imageUrl(String(hMap[hIdx] || '') + path, origin);
+        } catch (_) {
+          return '';
+        }
+      });
     },
 
     async imagePages(value, refresh = false) {
@@ -316,11 +400,20 @@
           data = JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|,\s*(?=[}\]])/g, (token) => token.startsWith('"') ? token : ''));
         } catch (_) { throw error(); }
         if (!Array.isArray(data.page_url) || !data.page_url.length) throw missing();
-        return data.page_url.map((rawUrl, index) => {
-          const url = imageUrl(rawUrl, origin);
-          if (!url) throw error();
+        const decodedExtra = this.decodeEncryptedPages(data, origin, data.page_url.length);
+        const allUrls = [...data.page_url, ...decodedExtra];
+        // Slide mode may supply only the first three links plus encrypted entries or dimensions for every page.
+        const count = Math.max(allUrls.length, Array.isArray(data.page_size) ? data.page_size.length : 0);
+        let ids;
+        const resolve = async (index) => {
+          ids ??= this.photoIds(id, count).catch((e) => { ids = null; throw e; });
+          return this.photo(id, (await ids)[index]);
+        };
+        return Array.from({ length: count }, (_, index) => {
+          const url = imageUrl(allUrls[index], origin);
           const size = data.page_size?.[index];
-          return { url, headers: { Referer: origin + '/' }, width: Number(size?.[0]) || undefined, height: Number(size?.[1]) || undefined, cacheKey: `wnacg:${id}:${index}` };
+          const link = url ? { url, headers: { Referer: origin + '/' } } : { resolve };
+          return { ...link, width: Number(size?.[0]) || undefined, height: Number(size?.[1]) || undefined, cacheKey: `wnacg:${id}:${index}` };
         });
       });
       this.pageRequests.set(id, pending);
@@ -334,7 +427,7 @@
     },
 
     async chapter(id, chapterId) {
-      const aid = idOf(chapterId || id);
+      const aid = idOf(chapterId && chapterId !== '_' ? chapterId : id);
       const pages = await this.imagePages(aid);
       return { pages: pages.map((page, index) => ({ token: String(index), width: page.width, height: page.height, cacheKey: page.cacheKey })) };
     },
@@ -342,9 +435,11 @@
     async resolveImage({ id, chapterId, index, token, retry = 0 }) {
       const page = Number(token ?? index);
       if (!Number.isInteger(page) || page < 0) throw missing();
-      const pages = await this.imagePages(chapterId || id, retry > 0);
+      const aid = idOf(chapterId && chapterId !== '_' ? chapterId : id);
+      const pages = await this.imagePages(aid, retry > 0);
       if (!pages[page]) throw missing();
-      return pages[page];
+      const { resolve, ...info } = pages[page];
+      return resolve ? { ...info, ...await resolve(page) } : info;
     },
   });
 })();

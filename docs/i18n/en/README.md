@@ -7,26 +7,27 @@
 <p align="center">Browse doujinshi, hentai anime, JAV, photo galleries, videos, novels and games, then pick up where you left off.</p>
 
 <p align="center">
-  <a href="https://github.com/drdon1234/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/drdon1234/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
+  <a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest"><img src="https://img.shields.io/github/v/release/twobirdsfly/Hentai-Park?label=Download&amp;color=C96442" alt="Download"></a>
   <img src="https://img.shields.io/badge/18%2B-Adult_content-C96442" alt="18+">
   <img src="https://img.shields.io/badge/Android_7.0%2B-333333" alt="Android 7.0+">
 </p>
 
-<p align="center"><a href="https://github.com/drdon1234/Hentai-Park/releases/latest">Download</a> · <a href="#screenshots">Product demo</a> · <a href="#features">Features</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/drdon1234/Hentai-Park/issues">Feedback</a></p>
+<p align="center"><a href="https://github.com/twobirdsfly/Hentai-Park/releases/latest">Download</a> · <a href="#screenshots">Product demo</a> · <a href="#features">Features</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/twobirdsfly/Hentai-Park/issues">Feedback</a></p>
 
 > **18+** Adults only, where permitted by local law. Content comes from third-party sites; HentaiPark does not host it.
 
 ## Download and platforms
 
-**[Download](https://github.com/drdon1234/Hentai-Park/releases/latest)**
+**For everyday use, I recommend Android and Windows.** I’ve fine-tuned the layout and controls on both platforms. The other versions are still in testing.
 
-**Android 7.0+**
+- **Android phones and tablets** can both use the Android 7.0+ APK. Most devices take `arm64-v8a`. The tablet layout and controls are still being tried out.
+- **Windows** has x64 and ARM64 installers and portable ZIPs.
+- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
+- **macOS** 12 or later supports the universal ZIP for Apple silicon and Intel.
+- **Linux** users on Ubuntu 26.04 x86_64 can download the preview DEB or [build and install it locally](../../linux/DEVELOPMENT.md).
+- **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires an instance credential. Use HTTPS or connect over HTTP on a trusted private network. Data doesn’t sync automatically across clients.
 
-[Platforms and installation](../../PLATFORMS.md)
-
-You can also [self-host Web (Beta)](../../../clients/web/DEPLOYMENT.md) for desktop and mobile browsers. Web is still in beta and its experience is being improved. Each instance is for one user; remote access requires HTTPS and an access credential. Web and Android keep separate data, with no cross-platform sync or backup import between them.
-
-iOS requires iOS 15 or later. IPA files must be signed before installation; see [platform differences](../../PLATFORMS.md#ios).
+[Platforms and installation](PLATFORMS.md)
 
 <a id="screenshots"></a>
 
@@ -63,11 +64,19 @@ Configure sign-in under More → Sites and proxies under More → Network when n
 
 [View all sites, rankings and reverse image search services](SITES.md)
 
+## Recommended third-party plugin repositories
+
+> **Disclaimer**: The third-party plugin repositories listed below are published and maintained independently by their respective authors and are not affiliated with HentaiPark. They are listed for reference only and are not audited, guaranteed, or endorsed by HentaiPark. HentaiPark assumes no responsibility for the security, legality, availability, or risks of using third-party plugins. Verify the source and decide for yourself whether a plugin is safe before installing or updating it.
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
+
 <a id="faq"></a>
 
 ## Limitations and FAQ
 
-Tavern requires your own OpenAI-compatible AI service. Messages, character settings, user persona and matched lore are sent to that service and may incur charges. See [Sites and services](SITES.md) for supported lorebook rules and import/export. Saved resources and conversations enter unencrypted library backups; AI settings and keys are excluded.
+Tavern sends messages, chat history, character definitions, your persona and matching lorebook entries to your chosen AI service. Charges may apply. Incognito chats are not saved automatically, but generating a reply still sends this context. See [Tavern and lorebooks](SITES.md).
+
+Online suggestions are off by default. Enabling them may send text to sites before you submit a search. Incognito mode disables online suggestions and pauses automatic checks for subscriptions, library changes and updates.
 
 Reading, playback, comments, subscriptions and downloads vary by site. Check what the app offers for each site. Site updates may require an app upgrade.
 
@@ -75,7 +84,7 @@ Image search sends images to the selected service; local image search history is
 
 **A site will not open or content is unavailable?**
 
-Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site. For supported birthday checks, the app uses the fixed date 1999-12-31 only after local adult confirmation; it does not read your real birthday.
+Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site.
 
 **Can I send comments or live chat?**
 
@@ -83,24 +92,40 @@ Comments, replies and live chat are read-only. When a game resource site require
 
 **How do I keep favorites and progress?**
 
-Export or restore .parkbak under More → Backup. Restore merges data and excludes downloaded files. Site sign-in and confirmation state, including cookies, can be included optionally for use on another device. Expired or device-bound sessions may require verification again. Backups are unencrypted; store them securely. Online game saves are excluded from .parkbak. The separate in-game import/export covers localStorage only, not IndexedDB; exported files are unencrypted.
+Export or restore .parkbak under More → Backup. Restore merges data and excludes downloaded files. Site sign-in and confirmation state, including cookies, can be included optionally for use on another device. Expired or device-bound sessions may require verification again. Backups containing site accounts or cookies require encryption.
+
+Manual backups use password encryption by default. You can choose an unencrypted file only if it excludes credentials. It may still contain characters and chats. Automatic backups use the local encryption key. Upgrading leaves older plaintext files unchanged, so keep them private.
+
+Web backups include model connection settings and parameters by default. Exporting model API keys requires explicit selection and encryption. Native library backups exclude model keys.
+
+Online game saves are excluded from .parkbak. The separate in-game import/export covers only localStorage. It excludes IndexedDB and creates unencrypted files.
 
 **How do I report an issue?**
 
 Use Issues and include the app version, site and steps to reproduce. Redact accounts, cookies, tokens, backups and full signed URLs.
 
+**Please avoid opening issues or pull requests to add or remove plugins in this repository.** Pull requests that add or remove plugins will fail the required merge check. Bug reports and fixes for existing plugins are welcome.
+
 [Log guide](DIAGNOSTICS.md)
 
 ## Star History
 
-<a href="https://www.star-history.com/#drdon1234/Hentai-Park&amp;Date">
+<a href="https://www.star-history.com/#twobirdsfly/Hentai-Park&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date&amp;theme=dark">
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
-    <img alt="Stars over time" src="https://api.star-history.com/svg?repos=drdon1234/Hentai-Park&amp;type=Date">
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
+    <img alt="Stars over time" src="https://api.star-history.com/svg?repos=twobirdsfly/Hentai-Park&amp;type=Date">
   </picture>
 </a>
 
+## How this got started
+
+It started when a friend complained about how much trouble it was to find things. I thought I’d build them a little toy, and I didn’t expect so many people to take an interest.
+
+The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit.
+
+If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
+
 ---
 
-[AGPL-3.0 · License](../../../LICENSE) · [Third-party notices](../../licenses/README.md) · [Platforms](../../PLATFORMS.md)
+[AGPL-3.0 · License](../../../LICENSE) · [Third-party notices](../../licenses/README.md) · [Platforms](PLATFORMS.md)

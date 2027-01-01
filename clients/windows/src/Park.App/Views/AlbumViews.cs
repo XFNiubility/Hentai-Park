@@ -1,0 +1,250 @@
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text.Json.Nodes;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Park.App.Controls;
+using Park.App.Services;
+using Park.App.Shell;
+using Park.App.Theme;
+using Park.Core.Localization;
+using Park.Core.Models;
+using Park.Core.Configuration;
+using Park.Engine.Sources;
+using Park.Engine.Runtime;
+
+namespace Park.App.Views;
+
+internal static class AlbumViews
+{
+    public static FrameworkElement Create(string sourceKey, WorkNavigationCallbacks callbacks, MainWindow window, JsonObject scope)
+    {
+        var record = AppHost.Instance.Sources.GetSource(sourceKey);
+        if (record is null || !record.Manifest.Capabilities.Album)
+            return ParkKit.EmptyState("\uE721", L.Tr("此站点暂无可浏览的相册。"), sourceKey);
+
+        var root = new WorkspacePage();
+        var items = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        var settings = AppSettings.Instance;
+        var expanded = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        var pageNumber = 0;
+        bool loading = false;
+        string? error = null;
+        var request = new CancellationTokenSource();
+        var initialLoad = ParkKit.PageLoading();
+        initialLoad.Visibility = Visibility.Collapsed;
+        var state = new StackPanel { Spacing = 16, Padding = new Thickness(0, 0, 0, 36) };
+        var refresh = ParkKit.TonalButton(L.Tr("刷新"), "\uE72C");
+
+        var filters = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 8 };
+        var kind = new ComboBox { Width = 150, Header = L.Tr("媒体"), PlaceholderText = L.Tr("全部") };
+        kind.Items.Add(new ComboBoxItem { Content = L.Tr("全部"), Tag = "all" });
+        kind.Items.Add(new ComboBoxItem { Content = L.Tr("图片"), Tag = "image" });
+        kind.Items.Add(new ComboBoxItem { Content = L.Tr("视频"), Tag = "video" });
+        kind.SelectedIndex = 0;
+        var from = ParkKit.DateField(L.Tr("起始日期"));
+        var to = ParkKit.DateField(L.Tr("结束日期"));
+        var clear = ParkKit.QuietButton(L.Tr("清除日期"), () => { from.Date = null; to.Date = null; });
+        clear.VerticalAlignment = VerticalAlignment.Bottom;
+        var range = ParkKit.Fields(from, to);
+        range.MaxWidth = 352;
+        filters.Children.Add(kind);
+        filters.Children.Add(range);
+        filters.Children.Add(clear);
+        var columns = new ComboBox { Header = L.Tr("相册列数"), ItemsSource = Enumerable.Range(1,6).ToArray(), SelectedItem = settings.AlbumColumns };
+        var collapse = new CheckBox { Content = L.Tr("收起同一作品的媒体"), IsChecked = settings.AlbumCollapsed, MinWidth = 0, VerticalAlignment = VerticalAlignment.Bottom };
+        filters.Children.Add(columns); filters.Children.Add(collapse);
+
+        var bodyHost = new Grid { RowSpacing = 12 };
+        bodyHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        bodyHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        bodyHost.Children.Add(filters);
+
+        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = state };
+        Grid.SetRow(scroll, 1); bodyHost.Children.Add(scroll);
+        Grid.SetRow(initialLoad, 1); bodyHost.Children.Add(initialLoad);
+        root.SetContentBody(ParkKit.SerifHeader(L.Tr("相册"), 26), refresh, bodyHost, maxWidth: 1120, wheelBody: () => scroll);
+
+        bool Matches(JsonObject row)
+        {
+            var date = row["date"]?.ToString();
+            DateTimeOffset parsed;
+            var hasDate = DateTimeOffset.TryParse(date, out parsed);
+            if (from.Date is { } start && (!hasDate || parsed.LocalDateTime.Date < start.Date)) return false;
+            if (to.Date is { } end && (!hasDate || parsed.LocalDateTime.Date > end.Date)) return false;
+            var selected = (kind.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "all";
+            return selected == "all" || row["media"] is JsonArray media && media.OfType<JsonObject>().Any(m => m["type"]?.ToString() == selected);
+        }
+
+        void Render()
+        {
+            state.Children.Clear();
+            clear.Visibility = from.Date != null || to.Date != null ? Visibility.Visible : Visibility.Collapsed;
+            if (from.Date > to.Date)
+            {
+                state.Children.Add(new TextBlock { Text = L.Tr("结束日期不能早于起始日期"),
+                    Foreground = ParkTheme.Current.Error, TextWrapping = TextWrapping.Wrap });
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(error)) state.Children.Add(ParkKit.EmptyState("\uE783", error!, sourceKey,
+                ParkKit.PrimaryButton(L.Tr("重试"), "\uE72C", () => _ = LoadAsync(cursor))));
+            var visible = items.Values.Where(Matches).ToList();
+            foreach (var row in visible)
+            {
+                var card = new StackPanel { Spacing = 8 };
+                var title = row["title"]?.ToString() ?? row["id"]!.ToString();
+                void OpenEntry()
+                {
+                    if (row["presentation"]?.ToString() == "work")
+                        window.OpenWork(WorkItem.FromJson(sourceKey,(JsonObject)row.DeepClone(),record.Manifest.Type),root);
+                    else
+                    {
+                        var post = SourceManager.ReadPost(record.Manifest,row);
+                        window.NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(post.Item,window,callbacks,post),true,root);
+                    }
+                }
+                card.Children.Add(ParkKit.TonalButton(title,onClick: OpenEntry));
+                if (row["date"] is not null) card.Children.Add(new TextBlock { Text = row["date"]!.ToString(), FontSize = 12, Foreground = ParkTheme.Current.OnSurfaceVariant });
+                var grid = new Grid { ColumnSpacing = 8, RowSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
+                if (row["media"] is JsonArray media)
+                {
+                    var selected = (kind.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "all";
+                    var matching = media.OfType<JsonObject>().Where(m => selected == "all" || m["type"]?.ToString() == selected).ToList();
+                    var id = row["id"]!.ToString();
+                    var folded = settings.AlbumCollapsed && !expanded.Contains(id);
+                    if (settings.AlbumCollapsed && matching.Count > 1)
+                        card.Children.Add(ParkKit.TonalButton(L.Tr(folded ? "展开" : "收起"),onClick: () => { if (!expanded.Remove(id)) expanded.Add(id); Render(); }));
+                    var count = folded ? Math.Min(1, matching.Count) : matching.Count;
+                    for (var col=0; col<settings.AlbumColumns; col++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+                    for (var index=0; index<count; index++)
+                    {
+                        var node = matching[index];
+                        var tile = PreviewTile(record.Manifest, node, row["locked"]?.GetValue<bool>() == true, row["coverBlurred"]?.GetValue<bool>()==true||node["coverBlurred"]?.GetValue<bool>()==true, title, OpenEntry,
+                            (verification, ct) => SiteReview.ShowAsync(root, window, verification, ct));
+                        if (index%settings.AlbumColumns==0) grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
+                        Grid.SetColumn(tile,index%settings.AlbumColumns); Grid.SetRow(tile,index/settings.AlbumColumns); grid.Children.Add(tile);
+                    }
+                }
+                card.Children.Add(grid);
+                state.Children.Add(new Border
+                {
+                    Background = ParkTheme.Current.Card,
+                    BorderBrush = ParkTheme.Current.OutlineVariant,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(14),
+                    Child = card,
+                });
+            }
+            if (visible.Count == 0 && string.IsNullOrWhiteSpace(error) && !loading) state.Children.Add(ParkKit.EmptyState("\uE721", L.Tr("没有结果"), record.Manifest.Name));
+            initialLoad.Visibility = loading && visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (loading && visible.Count > 0) state.Children.Add(new ProgressRing
+                { IsActive = true, Width = 24, Height = 24, HorizontalAlignment = HorizontalAlignment.Center });
+            if (!loading && cursor is not null)
+            {
+                var more = ParkKit.TonalButton(L.Tr("加载更多"), "\uE74B", onClick: () => _ = LoadAsync(cursor));
+                more.HorizontalAlignment = HorizontalAlignment.Center;
+                state.Children.Add(more);
+            }
+        }
+
+        async Task LoadAsync(string? next)
+        {
+            if (loading) return;
+            loading = true; error = null; request.Cancel(); request.Dispose(); request = new CancellationTokenSource(); Render();
+            try
+            {
+                var requestedPage = next is null ? 1 : pageNumber + 1;
+                var page = await AppHost.Instance.Sources.FetchAlbumAsync(sourceKey, scope, next, requestedPage, request.Token,
+                    (page, token) => SiteReview.ShowAsync(root, window, page, token));
+                if (request.IsCancellationRequested) return;
+                foreach (var row in page.Items)
+                {
+                    if (row["id"]?.ToString() is not { Length: > 0 } id) continue;
+                    if (items.TryGetValue(id, out var existing) && existing["media"] is JsonArray prior && row["media"] is JsonArray incoming)
+                    {
+                        var ids = prior.OfType<JsonObject>().Select(MediaKey).ToHashSet(StringComparer.Ordinal);
+                        foreach (var media in incoming.OfType<JsonObject>())
+                            if (ids.Add(MediaKey(media))) prior.Add(media.DeepClone());
+                    }
+                    else items[id] = row;
+                }
+                pageNumber = page.Page;
+                cursor = page.Cursor;
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            catch (Exception ex) { error = ex is SourceError se ? L.TranslatePlugin(record.Manifest.I18n, se.RawMessage, se.Params) : ex.Message; }
+            finally { loading = false; Render(); }
+        }
+
+        kind.SelectionChanged += (_, _) => Render();
+        columns.SelectionChanged += (_, _) => { if (columns.SelectedItem is int value) { settings.AlbumColumns=value; Render(); } };
+        collapse.Click += (_, _) => { settings.AlbumCollapsed=collapse.IsChecked==true; expanded.Clear(); Render(); };
+        from.DateChanged += (_, _) => Render();
+        to.DateChanged += (_, _) => Render();
+        refresh.Click += (_, _) => { if (loading) return; items.Clear(); cursor = null; pageNumber = 0; _ = LoadAsync(null); };
+        root.Unloaded += (_, _) => request.Cancel();
+        cursor = null; error = null; loading = false; Render(); _ = LoadAsync(null);
+        return root;
+    }
+
+    private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, bool forced, string title,
+        Action open, ReviewSitePage review)
+    {
+        var image = new Image { Height = 170, Stretch = Stretch.UniformToFill };
+        var url = media["preview"]?.ToString();
+        var preview = media["previewResource"] as JsonObject;
+        if (string.IsNullOrWhiteSpace(url) && preview is null && !locked && media["previewOnly"]?.GetValue<bool>() != true && media["type"]?.ToString() == "image")
+            url = media["url"]?.ToString();
+
+        var frame = new Border
+        {
+            Height = 170,
+            CornerRadius = new CornerRadius(10),
+            Background = ParkTheme.Current.ContainerHigh,
+            Child = image,
+        };
+        var button = new Button
+        {
+            Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
+            Content = frame,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(10),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, title);
+        button.Click += (_, _) => open();
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            WorkCardBuilder.BindCover(manifest,url,image,forced:forced);
+            return button;
+        }
+        if (preview is null)
+        {
+            frame.Child = new TextBlock
+            {
+                Text = L.Tr(media["type"]?.ToString() == "video" ? "视频" : "图片"),
+                FontFamily = ParkTheme.SansFont,
+                Foreground = ParkTheme.Current.OnSurfaceVariant,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            return button;
+        }
+
+        var tile = new StackPanel { Spacing = 4 };
+        var retry = ParkKit.TonalButton(L.Tr("重试"));
+        retry.Visibility = Visibility.Collapsed;
+        tile.Children.Add(button);
+        tile.Children.Add(retry);
+        // 仅在用户主动重试时提供验证，避免整屏预览并发请求弹窗。
+        var load=PrivatePreview.Bind(image,(refresh,ct)=>AppHost.Instance.Sources.FetchAlbumPreviewAsync(
+            manifest.Key, preview, AppHost.Instance.Images, ct, refresh, refresh ? review : null),forced,
+            failed:value=>retry.Visibility=value?Visibility.Visible:Visibility.Collapsed);
+        retry.Click+=(_,_)=>load(true);
+        return tile;
+    }
+
+    private static string MediaKey(JsonObject media) => media["id"]?.ToString() ?? media["url"]?.ToString() ?? media.ToJsonString();
+}

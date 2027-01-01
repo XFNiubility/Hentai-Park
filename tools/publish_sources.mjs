@@ -101,7 +101,7 @@ function validateChat(manifest) {
   }
 }
 
-function probeScript(runtimeCode, code, filename) {
+export function probeScript(runtimeCode, code, filename) {
   const context = createProbe(runtimeCode);
   const apiVersion = vm.runInContext('Park.API_VERSION', context, executionOptions);
   vm.runInContext('Park.__pending = null', context, executionOptions);
@@ -114,6 +114,16 @@ function probeScript(runtimeCode, code, filename) {
   );
   const manifest = JSON.parse(json);
   if (!manifest) throw new Error(`${filename} 没有调用 Park.register 注册源`);
+  for (const feed of manifest.feeds ?? []) {
+    if (feed.directory === undefined) continue;
+    const { option, mode } = feed.directory ?? {};
+    const field = Array.isArray(feed.options) && feed.options.find(item => item.key === option);
+    if (typeof option !== 'string' || !option || option.length > 128 || /[\u0000-\u001f\u007f]/.test(option) ||
+        !['page', 'shortcut'].includes(mode) || Object.keys(feed.directory).length !== 2 ||
+        !field || !['select', 'multi'].includes(field.type ?? 'select')) {
+      throw new Error(`${filename} 的频道 ${feed.key} 目录必须关联现有单选或多选字段`);
+    }
+  }
   return { apiVersion, manifest };
 }
 
@@ -180,6 +190,10 @@ export async function generateIndex({ root = defaultRoot, commit, previousIndex,
       throw new Error(`${key} 的清单 apiVersion 与运行时 API 不一致`);
     }
     versionParts(entry.minAppVersion);
+    if (entry.maxAppVersion !== undefined) {
+      versionParts(entry.maxAppVersion);
+      if (compareVersions(entry.maxAppVersion, entry.minAppVersion) <= 0) throw new Error(`${key} maxAppVersion 必须高于 minAppVersion`);
+    }
     const code = await readUtf8(await scriptPath(sourceRoot, entry.file));
     if (entry.file !== `${key}.js`) throw new Error(`${key} 的文件路径必须匹配 key`);
     const { apiVersion, manifest } = probeScript(runtimeCode, code, entry.file);
@@ -188,6 +202,9 @@ export async function generateIndex({ root = defaultRoot, commit, previousIndex,
     }
     if (manifest.minAppVersion !== entry.minAppVersion) {
       throw new Error(`${entry.file} 注册的 minAppVersion 与清单不一致`);
+    }
+    if ((manifest.maxAppVersion ?? undefined) !== (entry.maxAppVersion ?? undefined)) {
+      throw new Error(`${entry.file} 注册的 maxAppVersion 与清单不一致`);
     }
     const commonDeclarations = [manifest.searchCommonFilters, ...(manifest.feeds || []).map(feed => feed.commonFilters)];
     if (commonDeclarations.some(filters => filters && ('score' in filters || 'favorites' in filters)) &&
@@ -205,6 +222,13 @@ export async function generateIndex({ root = defaultRoot, commit, previousIndex,
     }
     if (entry.category === 'tavern' && (entry.type !== 'tavern' || manifest.type !== 'tavern' || !manifest.capabilities.detail || !manifest.capabilities.tavernAsset)) {
       throw new Error(`${entry.file} 的酒馆类型或资源能力无效`);
+    }
+    for (const options of [manifest.searchFilters, ...(manifest.feeds ?? []).map(feed => feed.options)]) {
+      if (!Array.isArray(options)) continue;
+      for (const option of options) {
+        if (option.dependsOn !== undefined && option.dynamic !== true)
+          throw new Error(`${key} 的筛选项 ${option.key} 只有动态项可声明 dependsOn`);
+      }
     }
     validateMedia(manifest);
     validateChat(manifest);
@@ -258,6 +282,7 @@ export async function generateIndex({ root = defaultRoot, commit, previousIndex,
       metadataOnly: manifest.metadataOnly,
       url: officialAssetUrl(commit, `assets/sources/${entry.file}`),
       sha256: digest, apiVersion: runtimeApi, minAppVersion: manifest.minAppVersion,
+      ...(manifest.maxAppVersion ? {maxAppVersion: manifest.maxAppVersion} : {}),
     });
   }
   const name = channel === 'metadata' ? 'HentaiPark Metadata' : channel === 'reverse-search' ? 'HentaiPark Reverse Search' : index.name;

@@ -2,42 +2,138 @@ import {randomBytes,randomUUID,createHash} from 'node:crypto';
 import {readTavernPng,writeTavernPng} from './tavern-png.js';
 import {buildTavernPrompt,buildWritingPrompt,tavernSettings,selectTavernLore} from './tavern-prompt.js';
 import {readTavernStream} from './tavern-stream.js';
-import {TavernConnections,normalizeConnectionEndpoint} from './tavern-connections.js';
+import {TavernConnections,normalizeConnectionEndpoint,providerEndpoint,providerPolicy,type ProviderPolicy} from './tavern-connections.js';
 import {WorldbookTerms} from './worldbook-terms.js';
+import type {WebDaemon} from './daemon.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {requestPinnedStream} from '@hentai-park/source-host';
-import {toPluginError,type PluginManifest} from '@hentai-park/source-contract';
+import {toPluginError} from '@hentai-park/source-contract';
 import type {SourceCatalog} from './catalog.js';
 import type {ContentRouteOptions} from './content-routes.js';
 import {contentError,contentObject,contentText,contentUrl} from './content-model.js';
+import {GameTransfers,type GameFileTicket} from './game-transfers.js';
 import {GameSessions} from './game-sessions.js';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
+import {fromRandomAccessReaderPromise,RandomAccessReader} from 'yauzl';
+import {mkdtemp,open,rm,writeFile,type FileHandle} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {crc32} from 'node:zlib';
+import { exportConversation } from './backup.js';
 type Row=Record<string,unknown>;
 const LIMIT=12*1024*1024;
+const CHARX_LIMIT = 192 * 1024 * 1024;
+// CHARX can start with a JPEG cover. ZIP offsets then count from the
+// first local file header, while the directory ends just before the footer.
+async function zipOffset(file: FileHandle, size: number) {
+  const tail = Buffer.alloc(Math.min(size, 65535 + 22));
+  const start = size - tail.length;
+  if ((await file.read(tail, 0, tail.length, start)).bytesRead !== tail.length) throw contentError();
+  for (let i = tail.length - 22; i >= 0; i--) {
+    if (tail.readUInt32LE(i) !== 0x06054b50 || i + 22 + tail.readUInt16LE(i + 20) !== tail.length) continue;
+    const offset = start + i - tail.readUInt32LE(i + 12) - tail.readUInt32LE(i + 16);
+    if (offset <= 0) return 0;
+    const header = Buffer.alloc(4);
+    await file.read(header, 0, 4, offset);
+    if (header.readUInt32LE() !== 0x04034b50) throw contentError();
+    return offset;
+  }
+  throw contentError();
+}
+class CardReader extends RandomAccessReader {
+  constructor(private readonly file: FileHandle, private readonly base: number) { super(); }
+  override _readStreamForRange(start: number, end: number) {
+    return this.file.createReadStream({start: this.base + start, end: this.base + end - 1, autoClose: false});
+  }
+  override read(buffer: Buffer, offset: number, length: number, position: number, done: (err: Error | null) => void) {
+    this.file.read(buffer, offset, length, this.base + position).then(
+      result => done(result.bytesRead === length ? null : contentError()), done);
+  }
+}
+async function readCharx(path: string, signal?: AbortSignal): Promise<unknown> {
+  const file = await open(path, 'r');
+  try {
+    const {size} = await file.stat();
+    const base = await zipOffset(file, size);
+    const archive = await fromRandomAccessReaderPromise(new CardReader(file, base), size - base, {validateEntrySizes: true});
+    try {
+      return await readCardEntry(archive, signal);
+    } finally {
+      archive.close();
+    }
+  } finally {
+    await file.close();
+  }
+}
+async function readCardEntry(archive: import('yauzl').ZipFile, signal?: AbortSignal) {
+    for await (const entry of archive.eachEntry()) {
+      signal?.throwIfAborted();
+      if (entry.fileName !== 'card.json') continue;
+      if (entry.isEncrypted()) throw contentError();
+      if (entry.uncompressedSize > LIMIT) throw contentError('RESOURCE_LIMIT', 422);
+      const stream = await archive.openReadStreamPromise(entry);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of stream) {
+        signal?.throwIfAborted();
+        size += chunk.length;
+        if (size > LIMIT) throw contentError('RESOURCE_LIMIT', 422);
+        chunks.push(chunk);
+      }
+      const card = Buffer.concat(chunks);
+      if (crc32(card) !== entry.crc32) throw contentError();
+      return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(card));
+    }
+  throw contentError();
+}
 function boundedJson(value:unknown):Row{const text=JSON.stringify(value);if(Buffer.byteLength(text)>LIMIT)throw contentError();let nodes=0;const visit=(v:unknown,depth=0)=>{if(depth>32||++nodes>100000)throw contentError();if(v&&typeof v==='object'){if(Array.isArray(v))v.forEach(x=>visit(x,depth+1));else for(const [key,item]of Object.entries(v)){if(['__proto__','constructor','prototype'].includes(key))throw contentError();visit(item,depth+1);}}else if(typeof v==='string')contentText(v,LIMIT,true);else if(v!==null&&typeof v!=='boolean'&&typeof v!=='number')throw contentError();};visit(value);return contentObject(value);}
 export function parseTavernAsset(input:unknown,png?:Uint8Array):{kind:string;format:string;data:Row}{const asset=contentObject(input);if(!['character','lorebook'].includes(String(asset.kind))||!['json','png'].includes(String(asset.format)))throw contentError();if(asset.format==='png'&&(asset.kind!=='character'||!png))throw contentError();const data=boundedJson(asset.format==='json'?asset.data:readTavernPng(png!));
  if(asset.kind==='character'){const card=contentObject(data.data??data),greetings=[card.first_mes,...(Array.isArray(card.alternate_greetings)?card.alternate_greetings:[])];if(typeof card.name!=='string'||!card.name.trim()||card.name.length>256||!['description','personality'].some(key=>typeof card[key]==='string'&&card[key].trim())&&!greetings.some(value=>typeof value==='string'&&value.trim()))throw contentError();}
  else{const book=data.entries?data:data.data&&typeof data.data==='object'?contentObject(data.data):data,entries=Array.isArray(book.entries)?book.entries:book.entries&&typeof book.entries==='object'?Object.values(book.entries):[];if(!entries.length||!entries.some(value=>value&&typeof value==='object'&&!Array.isArray(value)))throw contentError();}return {kind:String(asset.kind),format:String(asset.format),data};}
 function messages(input:unknown){if(!Array.isArray(input)||input.length>1000||Buffer.byteLength(JSON.stringify(input))>2_000_000)throw contentError('BAD_REQUEST',400);return input.map(value=>{const m=contentObject(value);if(!['system','user','assistant'].includes(String(m.role)))throw contentError('BAD_REQUEST',400);const result:Row={role:String(m.role),content:contentText(m.content,100000,true)};if(m.name!==undefined)result.name=contentText(m.name,256,true);if(m.status!==undefined){if(typeof m.status!=='string'||m.status.length>64)throw contentError('BAD_REQUEST',400);result.status=m.status;}if(m.alternatives!==undefined){if(!Array.isArray(m.alternatives)||m.alternatives.length>8)throw contentError('BAD_REQUEST',400);result.alternatives=m.alternatives.map(value=>{const alternative=contentObject(value);if(alternative.role!=='assistant')throw contentError('BAD_REQUEST',400);return {role:'assistant',content:contentText(alternative.content,100000,true),...(alternative.name!==undefined?{name:contentText(alternative.name,256,true)}:{}),...(alternative.status!==undefined?{status:contentText(alternative.status,64,true)}:{})};});}return result;});}
 export class TavernLibrary {
- constructor(private readonly db:DatabaseSync,private readonly catalog:SourceCatalog,private readonly allowLoopbackAi=false,private readonly terms?:WorldbookTerms,private readonly connections?:TavernConnections){}
+ constructor(private readonly db:DatabaseSync,private readonly catalog:SourceCatalog,private readonly policy: ProviderPolicy = false,private readonly terms?:WorldbookTerms,private readonly connections?:TavernConnections){}
  list(){return this.db.prepare('SELECT asset_id,source,work_id,kind,format,updated_at,version,data_json FROM tavern_assets ORDER BY updated_at DESC').all().map(row=>{const data=JSON.parse(String(row.data_json));return {assetId:row.asset_id,source:row.source,workId:row.work_id,kind:row.kind,format:row.format,updatedAt:row.updated_at,version:row.version,name:data.data?.name??data.name??row.work_id,tags:Array.isArray((data.data??data).tags)?(data.data??data).tags.filter((tag:unknown)=>typeof tag==='string'):[]};});}
  get(id:string){const row=this.db.prepare('SELECT * FROM tavern_assets WHERE asset_id=?').get(id);if(!row)throw contentError('NOT_FOUND',404);const stored=JSON.parse(String(row.data_json)),originalPng=stored.originalPng;delete stored.originalPng;return {assetId:row.asset_id,source:row.source,workId:row.work_id,kind:row.kind,format:row.format,data:stored,originalPng,updatedAt:row.updated_at,version:row.version};}
- async acquire(source:string,workId:string,signal?:AbortSignal){const raw=contentObject(await this.catalog.invoke(source,'tavernAsset',{id:workId},signal));let bytes:Uint8Array|undefined;if(raw.format==='png')bytes=await this.catalog.readAsset(source,contentUrl(raw.url),LIMIT,signal);return {...parseTavernAsset(raw,bytes),...(bytes?{originalPng:Buffer.from(bytes).toString('base64')}:{})};}
+ async acquire(source:string,workId:string,signal?:AbortSignal){
+   const raw = contentObject(await this.catalog.invoke(source,'tavernAsset',{id:workId},signal));
+   if (raw.format === 'charx' && raw.kind === 'character') {
+     const dir = await mkdtemp(join(tmpdir(), 'park-charx-'));
+     const path = join(dir, 'asset');
+     try {
+       const chunks = this.catalog.assetChunks(source, contentUrl(raw.url), CHARX_LIMIT, signal);
+       await writeFile(path, chunks, {mode: 0o600, flag: 'wx', signal});
+       signal?.throwIfAborted();
+       try {
+         return parseTavernAsset({kind: raw.kind, format: 'json', data: await readCharx(path,signal)});
+       } catch (error) {
+         signal?.throwIfAborted();
+         if (error instanceof Error && 'code' in error && error.code === 'RESOURCE_LIMIT') throw error;
+         throw contentError();
+       }
+     } finally {
+       await rm(dir, {recursive:true, force:true, maxRetries:3});
+     }
+   }
+   const bytes = raw.format === 'png' ? await this.catalog.readAsset(source,contentUrl(raw.url),LIMIT,signal) : undefined;
+   return {...parseTavernAsset(raw,bytes),...(bytes?{originalPng:Buffer.from(bytes).toString('base64')}:{})};
+ }
  save(source:string,workId:string,asset:{kind:string;format:string;data:Row;originalPng?:string},version?:number){const prior=this.db.prepare('SELECT asset_id,version FROM tavern_assets WHERE source=? AND work_id=?').get(source,workId);if(prior&&version!==undefined&&Number(prior.version)!==version)throw contentError('CONFLICT',409);const id=String(prior?.asset_id??randomUUID()),now=new Date().toISOString();const data=boundedJson(asset.data);if(asset.originalPng){if(!/^[A-Za-z0-9+/]+={0,2}$/.test(asset.originalPng)||Buffer.from(asset.originalPng,'base64').length>LIMIT)throw contentError();data.originalPng=asset.originalPng;}this.db.prepare('INSERT INTO tavern_assets(asset_id,source,work_id,kind,format,data_json,updated_at,version) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(source,work_id) DO UPDATE SET kind=excluded.kind,format=excluded.format,data_json=excluded.data_json,updated_at=excluded.updated_at,version=tavern_assets.version+1').run(id,source,workId,asset.kind,asset.format,JSON.stringify(data),now);return this.get(id);}
  update(assetId:string, data:Row, version:number,copy=false,portrait?:unknown){
   const prior=this.get(assetId);
-  if(!Number.isSafeInteger(version)||version!==Number(prior.version))throw contentError('CONFLICT',409);
+  if(!Number.isSafeInteger(version)||version<1||(!copy&&version!==Number(prior.version)))throw contentError('CONFLICT',409);
   const parsed=parseTavernAsset({kind:prior.kind,format:'json',data});
-  const image=portrait??prior.originalPng;
+  const image=portrait??(copy && version!==Number(prior.version)?undefined:prior.originalPng);
   if(image && prior.kind!=='character')throw contentError();
   const png=image?writeTavernPng(Buffer.from(contentText(image,LIMIT*2),'base64'),parsed.data):undefined;
   return this.save(copy?'local':String(prior.source),copy?randomUUID():String(prior.workId),{...parsed,...(png?{format:'png',originalPng:png.toString('base64')}:{})},version);
  }
  conversations(assetId:string){this.get(assetId);return this.db.prepare('SELECT conversation_id,messages_json,settings_json,updated_at,version FROM tavern_conversations WHERE asset_id=? ORDER BY updated_at DESC').all(assetId).map(row=>({conversationId:row.conversation_id,messages:JSON.parse(String(row.messages_json)),settings:JSON.parse(String(row.settings_json??'{}')),updatedAt:row.updated_at,version:row.version}));}
- saveConversation(assetId:string,input:Row){this.get(assetId);const id=input.conversationId===undefined?randomUUID():contentText(input.conversationId,128),prior=this.db.prepare('SELECT version,asset_id,settings_json FROM tavern_conversations WHERE conversation_id=?').get(id);if(prior&&(prior.asset_id!==assetId||Number(input.version)!==Number(prior.version)))throw contentError('CONFLICT',409);const rows=messages(input.messages),settings=input.settings===undefined?JSON.parse(String(prior?.settings_json??'{}')):tavernSettings(contentObject(input.settings)),now=new Date().toISOString();this.db.prepare('INSERT INTO tavern_conversations(conversation_id,asset_id,messages_json,settings_json,updated_at,version) VALUES(?,?,?,?,?,1) ON CONFLICT(conversation_id) DO UPDATE SET messages_json=excluded.messages_json,settings_json=excluded.settings_json,updated_at=excluded.updated_at,version=tavern_conversations.version+1').run(id,assetId,JSON.stringify(rows),JSON.stringify(settings),now);return {conversationId:id,messages:rows,settings,updatedAt:now,version:Number(prior?.version??0)+1};}
+ saveConversation(assetId:string,input:Row){
+  // 旧页面或已在途的普通会话写入也必须遵守实例的当前隐私设置。
+  if(this.db.prepare("SELECT 1 FROM app_settings WHERE key='incognito' AND value_json='true'").get())throw contentError('INCOGNITO',403);
+  this.get(assetId);const id=input.conversationId===undefined?randomUUID():contentText(input.conversationId,128),prior=this.db.prepare('SELECT version,asset_id,settings_json FROM tavern_conversations WHERE conversation_id=?').get(id);if(prior&&(prior.asset_id!==assetId||Number(input.version)!==Number(prior.version)))throw contentError('CONFLICT',409);const rows=messages(input.messages),settings=input.settings===undefined?JSON.parse(String(prior?.settings_json??'{}')):tavernSettings(contentObject(input.settings)),now=new Date().toISOString();this.db.prepare('INSERT INTO tavern_conversations(conversation_id,asset_id,messages_json,settings_json,updated_at,version) VALUES(?,?,?,?,?,1) ON CONFLICT(conversation_id) DO UPDATE SET messages_json=excluded.messages_json,settings_json=excluded.settings_json,updated_at=excluded.updated_at,version=tavern_conversations.version+1').run(id,assetId,JSON.stringify(rows),JSON.stringify(settings),now);return {conversationId:id,messages:rows,settings,updatedAt:now,version:Number(prior?.version??0)+1};}
  removeAsset(assetId:string,version?:number){const row=this.get(assetId);if(version!==undefined&&Number(row.version)!==version)throw contentError('CONFLICT',409);const used=this.db.prepare(`SELECT 1 FROM tavern_conversations c WHERE c.asset_id<>? AND (
    EXISTS(SELECT 1 FROM json_each(c.settings_json,'$.castIds') WHERE value=?) OR
    EXISTS(SELECT 1 FROM json_each(c.settings_json,'$.worldbookIds') WHERE value=?)) LIMIT 1`).get(assetId,assetId,assetId);
@@ -45,13 +141,20 @@ export class TavernLibrary {
   this.db.exec('SAVEPOINT tavern_asset_del');try{this.db.prepare('DELETE FROM tavern_conversations WHERE asset_id=?').run(assetId);this.db.prepare('DELETE FROM tavern_assets WHERE asset_id=?').run(assetId);this.db.exec('RELEASE tavern_asset_del');}catch(error){this.db.exec('ROLLBACK TO tavern_asset_del;RELEASE tavern_asset_del');throw error;}return {deleted:true};}
  removeConversation(assetId:string,conversationId:string,version?:number){const prior=this.db.prepare('SELECT version,asset_id FROM tavern_conversations WHERE conversation_id=?').get(conversationId);if(!prior||prior.asset_id!==assetId)throw contentError('NOT_FOUND',404);if(version!==undefined&&Number(prior.version)!==version)throw contentError('CONFLICT',409);this.db.prepare('DELETE FROM tavern_conversations WHERE conversation_id=?').run(conversationId);return {deleted:true};}
  async listModels(input:Row,signal?:AbortSignal){
-  if(input.connectionId!==undefined){if(!this.connections)throw contentError('CONFIG',503);const stored=await this.connections.credentials(contentText(input.connectionId,128));input={...stored,...input,endpoint:input.endpoint??stored.endpoint,apiKey:input.apiKey||stored.apiKey};}
-  const url=new URL(normalizeConnectionEndpoint(input.endpoint)),local=url.protocol==='http:';if(local&&!this.allowLoopbackAi)throw contentError('LOCAL_AI_DISABLED',403);
+  if(input.connectionId!==undefined){
+    if(!this.connections)throw contentError('CONFIG',503);
+    const stored=await this.connections.credentials(contentText(input.connectionId,128));
+    // A saved key is bound to the complete normalized endpoint, including its base path.
+    const endpoint=normalizeConnectionEndpoint(input.endpoint??stored.endpoint);
+    if(endpoint!==stored.endpoint)throw contentError('CONFLICT',409);
+    input={...input,endpoint,apiKey:input.apiKey||stored.apiKey};
+  }
+  const policy=providerPolicy(this.policy),url=providerEndpoint(input.endpoint,policy),local=url.protocol==='http:';
   const key=contentText(input.apiKey??'',16384,true);if(local&&key)throw contentError('INSECURE_KEY',400);
   const isAnthropic=url.hostname==='api.anthropic.com'||/\/anthropic\b/i.test(url.pathname);
   const modelsPath=url.pathname.replace(/\/$/,'')+(isAnthropic&&!url.pathname.endsWith('/v1')?'/v1/models':'/models');
   const headers:Record<string,string>=isAnthropic?{'anthropic-version':'2023-06-01',...(key?{'x-api-key':key}:{})}:(key?{authorization:'Bearer '+key}:{});
-  const response=await requestPinnedStream(new URL(modelsPath,url.origin).href,{method:'GET',headers,followRedirects:false,allowLoopback:this.allowLoopbackAi,allowHttpsPort:true,signal});
+  const response=await requestPinnedStream(new URL(modelsPath,url.origin).href,{method:'GET',headers,followRedirects:false,...policy,allowHttpsPort:true,signal});
   if(!response.ok){await response.body?.cancel();throw contentError('HTTP',502);}
   const reader=response.body?.getReader(),chunks:Uint8Array[]=[];let size=0;try{if(reader)for(;;){const next=await reader.read();if(next.done)break;size+=next.value.length;if(size>2*1024*1024)throw contentError('PARSE');chunks.push(next.value);}}finally{await reader?.cancel().catch(()=>{});}
   let parsed:Row;try{parsed=contentObject(JSON.parse(Buffer.concat(chunks).toString('utf8')));}catch{throw contentError('PARSE');}
@@ -67,7 +170,7 @@ export class TavernLibrary {
   const cast=(actorSettings.castIds as string[]??[]).map(id=>this.get(id));
   if(cast.some(actor=>actor.kind!=='character'))throw contentError('BAD_REQUEST',400);
   const asset=cast.find(actor=>actor.assetId===actorSettings.speakerId)??baseAsset;
-  const url=new URL(normalizeConnectionEndpoint(input.endpoint)),local=url.protocol==='http:';if(local&&!this.allowLoopbackAi)throw contentError('LOCAL_AI_DISABLED',403);
+  const policy=providerPolicy(this.policy),url=providerEndpoint(input.endpoint,policy),local=url.protocol==='http:';
   const key=contentText(input.apiKey??'',16384,true),model=contentText(input.model,256),history=messages(input.messages) as Array<{role:string;content:string}>,settings=tavernSettings(input),books=(settings.worldbookIds as string[]??[]).map(id=>{const book=this.get(id);if(book.kind!=='lorebook')throw contentError('BAD_REQUEST',400);const data=contentObject(book.data);return data.entries?data:contentObject(data.data);}),data=contentObject(asset.data);
   if(cast.length){
     const others=[baseAsset,...cast].filter(actor=>actor!==asset).map(actor=>{const raw=contentObject(actor.data),card=contentObject(raw.data??raw);return String(card.name)+': '+String(card.description??'');});
@@ -81,21 +184,24 @@ export class TavernLibrary {
    const systemText=prompt.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n\n');
    const chatMsgs=prompt.messages.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'assistant':'user',content:m.content}));
    const msgPath=url.pathname.endsWith('/messages')?url.pathname:url.pathname.replace(/\/$/,'')+(url.pathname.endsWith('/v1')?'/messages':'/v1/messages');
-   response=await requestPinnedStream(new URL(msgPath,url.origin).href,{method:'POST',headers:{'content-type':'application/json',accept:'text/event-stream','anthropic-version':'2023-06-01',...(key?{'x-api-key':key}:{})},body:JSON.stringify({model,system:systemText,messages:chatMsgs,stream:true,temperature:Math.min(1,prompt.temperature),max_tokens:prompt.maxTokens}),followRedirects:false,allowLoopback:this.allowLoopbackAi,allowHttpsPort:true,signal});
+   response=await requestPinnedStream(new URL(msgPath,url.origin).href,{method:'POST',headers:{'content-type':'application/json',accept:'text/event-stream','anthropic-version':'2023-06-01',...(key?{'x-api-key':key}:{})},body:JSON.stringify({model,system:systemText,messages:chatMsgs,stream:true,temperature:Math.min(1,prompt.temperature),max_tokens:prompt.maxTokens}),followRedirects:false,...policy,allowHttpsPort:true,signal});
   }else{
-   response=await requestPinnedStream(new URL(url.pathname.replace(/\/$/,'')+'/chat/completions',url.origin).href,{method:'POST',headers:{'content-type':'application/json',accept:'text/event-stream',...(key?{authorization:'Bearer '+key}:{})},body:JSON.stringify({model,messages:prompt.messages,stream:true,temperature:prompt.temperature,max_tokens:prompt.maxTokens}),followRedirects:false,allowLoopback:this.allowLoopbackAi,allowHttpsPort:true,signal});
+   response=await requestPinnedStream(new URL(url.pathname.replace(/\/$/,'')+'/chat/completions',url.origin).href,{method:'POST',headers:{'content-type':'application/json',accept:'text/event-stream',...(key?{authorization:'Bearer '+key}:{})},body:JSON.stringify({model,messages:prompt.messages,stream:true,temperature:prompt.temperature,max_tokens:prompt.maxTokens}),followRedirects:false,...policy,allowHttpsPort:true,signal});
   }
   const result=await readTavernStream(response,onDelta,signal);
   return {...result,inspection:assetId===undefined?undefined:prompt.messages,matchedEntries:prompt.matchedEntries,unsupportedEntries:prompt.unsupportedEntries,trimmedHistory:prompt.trimmedHistory};
  }
 }
-export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,db:DatabaseSync,options:ContentRouteOptions&{dataDirectory?:string}){
- const configured=options.dataDirectory??process.env.DATA_DIR??'test/special-content',memory=!db.prepare('PRAGMA database_list').all().some(row=>row.name==='main'&&row.file),directory=memory&&resolve(configured)===process.cwd()?join('test','tavern-memory-'+randomUUID()):configured,terms=new WorldbookTerms(db),connections=new TavernConnections(db,join(directory,'tavern-private'),options.allowLoopbackAi===true),library=new TavernLibrary(db,catalog,options.allowLoopbackAi===true,terms,connections),games=new GameSessions(catalog,join(directory,'game-state')),files=new Map<string,{source:string;url:string;filename:string;owner:string;expires:number}>();app.addHook('onReady',()=>connections.ready());app.addHook('onClose',()=>games.closeAll());
+export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,db:DatabaseSync,options:ContentRouteOptions&{dataDirectory?:string;daemon:WebDaemon;aiPolicy?:ProviderPolicy}){
+ const configured=options.dataDirectory??process.env.DATA_DIR??'test/special-content',memory=!db.prepare('PRAGMA database_list').all().some(row=>row.name==='main'&&row.file),directory=memory&&resolve(configured)===process.cwd()?join('test','tavern-memory-'+randomUUID()):configured,terms=new WorldbookTerms(db),connections=new TavernConnections(db,options.aiPolicy ?? (options.allowLoopbackAi===true)),library=new TavernLibrary(db,catalog,options.aiPolicy ?? (options.allowLoopbackAi===true),terms,connections),games=new GameSessions(catalog,join(directory,'game-state')),files=new Map<string,GameFileTicket>();
+ const transfers=new GameTransfers(db,catalog,join(directory,'game-downloads'));
+ app.addHook('onReady',async()=>{await connections.ready();await transfers.recover();});
+ app.addHook('preClose',()=>transfers.close());app.addHook('onClose',()=>games.closeAll());
  const generations=new Map<string,Set<AbortController>>();app.addHook('preClose',async()=>{for(const controllers of generations.values())for(const controller of controllers)controller.abort();await games.closeAll();});
  const generationConnections=new Map<AbortController,string>(),plans=new Map<string,{owner:string;assetId:string;locale:string;content:string;markers:Record<string,string>;revision:number;expires:number}>(),translations=new Map<string,{text:string;expires:number}>(),digest=(text:string)=>createHash('sha256').update(text).digest('hex'),translationKey=(owner:string,assetId:string,locale:string,revision:number,content:string)=>JSON.stringify([owner,assetId,locale,revision,digest(content)]),translationEnabled=()=>JSON.parse(String(db.prepare("SELECT value_json FROM app_settings WHERE key='contentTranslationEnabled'").get()?.value_json??'false'))===true;
  const p=(r:FastifyRequest)=>contentObject(r.params),body=(r:FastifyRequest)=>contentObject(r.body??{}),sig=(r:FastifyRequest)=>options.signal?.(r),source=(r:FastifyRequest)=>contentText(p(r).source,100),work=(r:FastifyRequest)=>contentText(p(r).workId,512);
  const stopConnection=(id:string)=>{for(const [controller,connection]of generationConnections)if(connection===id)controller.abort();};
- app.get('/api/v1/tavern/connections',async()=>({items:connections.list()}));
+ app.get('/api/v1/tavern/connections',async()=>({items:connections.list(),policy:providerPolicy(options.aiPolicy ?? (options.allowLoopbackAi===true))}));
  app.post('/api/v1/tavern/connections',async r=>{const input=body(r),result=await connections.save(input);stopConnection(String(result.connectionId));return result;});
  app.post('/api/v1/tavern/connections/models',async r=>library.listModels(body(r),sig(r)));
  app.delete('/api/v1/tavern/connections/:connectionId',async r=>{const id=contentText(p(r).connectionId,128),result=connections.remove(id,Number(body(r).version));stopConnection(id);return result;});
@@ -108,10 +214,84 @@ export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,
  app.post('/api/v1/tavern/assets/:assetId/translation-plan',async r=>{const input=body(r),owner=options.sessionId(r),assetId=contentText(p(r).assetId,128),locale=contentText(input.locale,32);if(!translationEnabled()||input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const entry=library.loreEntries(assetId,bookIds(input.bookIds)).find(row=>row.key===input.entryKey);if(!entry)throw contentError('NOT_FOUND',404);for(const [id,plan]of plans)if(plan.expires<Date.now())plans.delete(id);if(plans.size>=256)throw contentError('RATE_LIMITED',429);const protectedText=await terms.protect(locale,entry.content,sig(r)),planId=randomBytes(24).toString('base64url');plans.set(planId,{owner,assetId,locale,content:entry.content,markers:protectedText.markers,revision:protectedText.revision,expires:Date.now()+600000});return {planId,chunks:protectedText.chunks,original:entry.content};});
  app.post('/api/v1/tavern/assets/:assetId/translation-restore',async r=>{const input=body(r),id=contentText(input.planId,128),plan=plans.get(id),owner=options.sessionId(r),assetId=contentText(p(r).assetId,128);if(!translationEnabled()||input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);if(!plan||plan.owner!==owner||plan.assetId!==assetId||plan.expires<Date.now())throw contentError('NOT_FOUND',404);if((terms.snapshot(plan.locale)?.revision??0)!==plan.revision)throw contentError('CONFLICT',409);const text=terms.restore(contentText(input.text,1000000,true),plan.markers);plans.delete(id);for(const [key,value]of translations)if(value.expires<Date.now())translations.delete(key);if(translations.size>=1000)throw contentError('RATE_LIMITED',429);translations.set(translationKey(owner,assetId,plan.locale,plan.revision,plan.content),{text,expires:Date.now()+900000});return {text,original:plan.content};});
  app.get('/api/v1/games/:source/:workId/resources',async r=>({...await catalog.gameResources(source(r),work(r),sig(r)),requestId:r.id}));
- app.post('/api/v1/games/:source/:workId/resolve',async r=>{const input=body(r);if(input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const result=await catalog.resolveGameResource(source(r),work(r),contentText(input.resourceId,512),contentText(input.channelId,512),sig(r));if(result.kind==='direct'){for(const [id,value]of files)if(value.expires<Date.now())files.delete(id);if(files.size>=1000)throw contentError('RATE_LIMITED',429);const token=randomBytes(32).toString('base64url');files.set(token,{source:source(r),url:String(result.url),filename:String(result.filename??'game-resource'),owner:options.sessionId(r),expires:Date.now()+60000});return {...result,url:undefined,downloadUrl:'/api/v1/game-files/'+token,requestId:r.id};}return {...result,requestId:r.id};});
- app.get('/api/v1/game-files/:token',async(r,reply)=>{const token=contentText(p(r).token,128),entry=files.get(token);if(!entry||entry.owner!==options.sessionId(r)||entry.expires<Date.now())throw contentError('NOT_FOUND',404);files.delete(token);const response=await catalog.fetchAsset(entry.source,entry.url,sig(r));if(!response.ok)throw contentError('HTTP',502);let bytes=0;const stream=response.body?.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({transform(chunk,controller){bytes+=chunk.length;if(bytes>8*1024*1024*1024)throw contentError('RESOURCE_LIMIT',413);controller.enqueue(chunk);}}));reply.header('content-type','application/octet-stream').header('cache-control','private, no-store').header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(entry.filename.replace(/[\r\n/\\]/g,'_')));return reply.send(stream);});
+ app.post('/api/v1/games/:source/:workId/resolve',async r=>{const input=body(r);if(input.confirmed!==true)throw contentError('CONFIRM_REQUIRED',409);const result=await catalog.resolveGameResource(source(r),work(r),contentText(input.resourceId,512),contentText(input.channelId,512),input.consent,sig(r));if(result.kind==='direct'){for(const [id,value]of files)if(value.expires<Date.now())files.delete(id);if(files.size>=1000)throw contentError('RATE_LIMITED',429);const token=randomBytes(32).toString('base64url');files.set(token,{source:source(r),work:work(r),resourceId:String(input.resourceId),channelId:String(input.channelId),extractionCode:result.extractionCode,archivePassword:result.archivePassword,busy:false,url:String(result.url),filename:String(result.filename??'game-resource'),owner:options.sessionId(r),expires:Date.now()+60000});return {...result,url:undefined,downloadUrl:'/api/v1/game-files/'+token,requestId:r.id};}return {...result,requestId:r.id};});
+ app.get('/api/v1/game-downloads',async()=>({items:await transfers.list()}));
+ app.post('/api/v1/game-files/:token/enqueue',async r=>{
+   const token=contentText(p(r).token,128),entry=files.get(token);
+   if (!entry || entry.owner!==options.sessionId(r) || entry.expires<=Date.now()) throw contentError('NOT_FOUND',404);
+   if (entry.busy) throw contentError('VERSION_CONFLICT',409);
+   const task=transfers.start(entry,contentText(body(r).title,512));
+   files.delete(token);
+   return task;
+ });
+ app.post('/api/v1/game-downloads/:id/cancel',async r=>{await transfers.cancel(contentText(p(r).id,64));return {cancelled:true};});
+ app.delete('/api/v1/game-downloads/:id',async r=>{transfers.remove(contentText(p(r).id,64));return {removed:true};});
+ app.get('/api/v1/game-download-files/:id',async(r,reply)=>{
+   const {file,filename,bytes}=await transfers.file(contentText(p(r).id,64));
+   reply.header('cache-control','private, no-store').header('content-length',bytes).type('application/octet-stream')
+     .header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(filename).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16)));
+   if (r.method==='HEAD'){await file.close();return reply.send();}
+   return reply.send(file.createReadStream());
+ });
+ app.get('/api/v1/game-files/:token',async (r,reply)=>{
+   const token=contentText(p(r).token,128),entry=files.get(token);
+   reply.header('cache-control','private, no-store');
+   const navigation=r.method==='GET' && r.headers.accept?.includes('text/html');
+   if(!entry || entry.owner!==options.sessionId(r)){
+     if(navigation)return reply.redirect('/game-download',303);
+     throw contentError('NOT_FOUND',404);
+   }
+   const recovery=(retry:boolean)=>{
+     const fields=new URLSearchParams({source:entry.source,work:entry.work});
+     if(retry)fields.set('ticket',token);
+     return reply.redirect('/game-download#'+fields.toString(),303);
+   };
+   if(entry.expires<=Date.now()){
+     files.delete(token);
+     if(navigation)return recovery(false);
+     throw contentError('NOT_FOUND',404);
+   }
+   if(r.method==='HEAD')return reply.code(204).send();
+   if(entry.busy){
+     if(navigation)return recovery(true);
+     throw contentError('VERSION_CONFLICT',409);
+   }
+   entry.busy=true;
+   try{
+     const response=await catalog.fetchAsset(entry.source,entry.url,sig(r));
+     if(!response.ok || !response.body){
+       await response.body?.cancel();
+       const stale=[401,403,404,410].includes(response.status);
+       if(stale)files.delete(token);
+       if(navigation){entry.busy=false;return recovery(!stale);}
+       throw contentError('HTTP',502);
+     }
+     let bytes=0;
+     const stream=response.body.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({
+       transform(chunk,controller){
+         bytes+=chunk.length;
+         if(bytes>8*1024*1024*1024)throw contentError('RESOURCE_LIMIT',413);
+         controller.enqueue(chunk);
+       },
+     }));
+     reply.raw.once('finish',()=>files.delete(token));
+     reply.raw.once('close',()=>{entry.busy=false;});
+     reply.header('content-type','application/octet-stream').header('content-disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(entry.filename.replace(/[\r\n/\\]/g,'_')));
+     return reply.send(stream);
+   }catch(error){
+     entry.busy=false;
+     if(navigation)return recovery(files.has(token));
+     throw error;
+   }
+ });
  app.post('/api/v1/games/:source/:workId/play',async r=>({...await games.open(source(r),work(r),options.sessionId(r),await catalog.onlineGame(source(r),work(r),options.sessionId(r),sig(r)),sig(r)),requestId:r.id}));
- app.get('/api/v1/game-sessions/:gameId/frame',async(r,reply)=>reply.type('image/jpeg').header('cache-control','private, no-store').send(await games.frame(contentText(p(r).gameId,128),options.sessionId(r))));
+  app.head('/api/v1/game-sessions/:gameId/frame', async (request, reply) => {
+    games.keepAlive(contentText(p(request).gameId, 128), options.sessionId(request));
+    return reply.header('cache-control', 'private, no-store').code(204).send();
+  });
+  app.get('/api/v1/game-sessions/:gameId/frame', {exposeHeadRoute: false}, async (request, reply) =>
+    reply.type('image/jpeg').header('cache-control', 'private, no-store')
+      .send(await games.frame(contentText(p(request).gameId, 128), options.sessionId(request))));
  app.get('/api/v1/game-sessions/:gameId/audio',async(r,reply)=>games.audio(contentText(p(r).gameId,128),options.sessionId(r),reply));
  app.post('/api/v1/game-sessions/:gameId/input',async r=>games.input(contentText(p(r).gameId,128),options.sessionId(r),body(r)));
  app.get('/api/v1/game-sessions/:gameId/saves',async r=>games.exportSaves(contentText(p(r).gameId,128),options.sessionId(r)));
@@ -119,10 +299,9 @@ export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,
  app.post('/api/v1/game-sessions/:gameId/close',async r=>{await games.closeOwned(contentText(p(r).gameId,128),options.sessionId(r));return {closed:true};});
  app.get('/api/v1/tavern/assets',async()=>({items:library.list()}));
  app.get('/api/v1/tavern/assets/:assetId',async r=>library.get(contentText(p(r).assetId,128)));
- app.get('/api/v1/tavern/assets/:assetId/revisions',async r=>{
-  const assetId=contentText(p(r).assetId,128);
-  const rows=db.prepare('SELECT revision,updated_at,content_json FROM tavern_edits WHERE asset_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 8').all(assetId);
-  return {items:rows.map(row=>({revision:row.revision,date:row.updated_at,data:JSON.parse(String(row.content_json))}))};
+ app.get('/api/v1/tavern/assets/:assetId/revisions',async (request,reply)=>{
+  const assetId=contentText(p(request).assetId,128);
+  return options.daemon.forward(request,reply,'tavern/assets/'+encodeURIComponent(assetId)+'/revisions');
  });
  app.post('/api/v1/tavern/assets/:assetId',async r=>{
   const input=body(r);
@@ -138,6 +317,13 @@ export function registerSpecialRoutes(app:FastifyInstance,catalog:SourceCatalog,
  }const png=input.pngBase64?Buffer.from(contentText(input.pngBase64,LIMIT*2),'base64'):undefined,asset=parseTavernAsset(input,png);return library.save('local',contentText(input.workId??randomUUID(),512),{...asset,...(png?{originalPng:png.toString('base64')}:{})});});
  app.get('/api/v1/tavern/assets/:assetId/conversations',async r=>({items:library.conversations(contentText(p(r).assetId,128))}));
  app.post('/api/v1/tavern/assets/:assetId/conversations',async r=>library.saveConversation(contentText(p(r).assetId,128),body(r)));
+ app.post('/api/v1/tavern/assets/:assetId/conversations/:conversationId/export',async (r,reply)=>{
+  if(db.prepare("SELECT 1 FROM app_settings WHERE key='incognito' AND value_json='true'").get())throw contentError('INCOGNITO',403);
+  const version=body(r).version;
+  if(typeof version!=='number'||!Number.isSafeInteger(version))throw contentError('BAD_REQUEST',400);
+  reply.header('cache-control','private, no-store');
+  return exportConversation(db,contentText(p(r).assetId,128),contentText(p(r).conversationId,128),version);
+ });
  app.delete('/api/v1/tavern/assets/:assetId/conversations/:conversationId',async r=>{const input=body(r);return library.removeConversation(contentText(p(r).assetId,128),contentText(p(r).conversationId,128),input.version===undefined?undefined:Number(input.version));});
  function trackGeneration(r:FastifyRequest, raw:import('node:http').ServerResponse, connectionId:unknown){
   const owner=options.sessionId(r),owned=generations.get(owner)??new Set<AbortController>();

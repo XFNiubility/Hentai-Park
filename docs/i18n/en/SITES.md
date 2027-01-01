@@ -10,7 +10,19 @@ Reading, playback, comments, subscriptions and downloads vary by site. Check wha
 
 Update checks ask before removing withdrawn official plugins, their settings, login sessions and stored files. Downloaded content is retained, and personal plugins are unaffected.
 
-Enable **Remember filters** and apply your selection to reuse it the next time you open the same site search or feed. Dates include both endpoints and exclude works without a recognizable date. itch.io search can filter by author and genre. KUN Galgame search can filter by resource platform and language. Drag the E-Hentai minimum rating slider between 0 and 5 stars. The value beside it updates to two decimal places.
+Enable **Remember filters** and apply your selection to reuse it the next time you open the same site search or feed. Dates include both endpoints and exclude works without a recognizable date. itch.io search can filter by author and genre. KUN Galgame search can filter by resource platform and language. E-Hentai lets you filter by a minimum rating of 0–5 stars.
+
+On E-Hentai, nhentai, JM and WNACG, choose **Select tags** in the work details, select at least two tags, then search for works that have all of them. JM supports this for ordinary tags only.
+
+On the JM Categories page you can combine tags and sort the results. Ordinary tags search the tag field. Adding a popular keyword or special category searches all fields, including titles and authors.
+
+On Android, expand or collapse the original tags on an MRDS article. Tap a tag to see related articles, or long-press it to copy, translate, subscribe to updates, or block it. Comments and replies are read-only.
+
+On Apple devices, sign in and open Site favorites in the library to browse saved works on E-Hentai, JM and PicACG. E-Hentai and JM support filtering by folder. PicACG lists the most recently saved works first. JM can save works to the default location or an existing custom folder. Local favorites are stored separately. To sign back in automatically when a JM session expires, enable the option in JM site settings and sign in again. Your username and password are saved on this device and cleared when you sign out.
+
+In site settings, you can set the User-Agent and headers for HTTPS requests the plugin sends to that site. Enter headers as a JSON object, for example `{"Accept-Language":"en"}`. To import cookies, enter `name=value; theme=dark`. Saving merges them into the homepage host’s (or the declared site origin’s, for an external landing page) cookies, updating entries with the same name and root path (`/`). Backups containing site accounts or cookies require encryption.
+
+When you sign in to PicACG (哔咔漫画) manually, the app keeps a session token and discards your password. Sign in again when the token expires. Only the optional managed account stores encrypted credentials for automatic sign-in.
 
 ## Supported sites
 
@@ -31,8 +43,32 @@ Enable **Remember filters** and apply your selection to reuse it the next time y
 | Creator communities | Pixiv · Reddit · X / Twitter · myfans.jp · pixivFANBOX · Telegram |
 | Novels | Cool18 · Book18 · Canovel · 69story · Literotica · Lush Stories · StoriesOnline |
 | Tavern | Chub AI · Character Tavern · RisuRealm |
-| Game resources | KUN Galgame · GalgameX · 次元茶馆 |
+| Game resources | KUN Galgame · GalgameX · 次元茶馆 · Shuishi Games |
 | Online games | itch.io · Gamcore |
+
+Open Pixiv under Creator communities and choose Novels, or select Novels in the Work type search filter. On Web, macOS, Linux and Windows, paste a link to an individual novel into the Pixiv search box to open its details. Save and resume each story separately. Return to its details to open the previous or next story when available. The reader shows plain text. Open the original for illustrations. The same Pixiv login and access rules apply.
+
+On Web, macOS, Linux and Windows, select Author within Pixiv to search for creators. Searching by nickname requires signing in to Pixiv. You can look up a numeric UID or paste a public profile link without signing in. Select an author on a work’s details page to open the matching tab and browse pages of illustrations, manga or novels. On existing installations, review the Pixiv update under Sites.
+
+Rule34Video opens on the ratings chart. You can also browse the latest or most popular videos, or explore by category.
+
+CamwhoresBay offers latest, most viewed, top rated, categories, tags and playlists. Rankings cover today, this week, this month or all time.
+
+MissAV opens with recommendations, followed by the monthly chart. Chinese subtitles and uncensored leaks have separate sections. If recommendations fail, related titles may come from the same series or feature the same performer.
+
+Hanime1 search and categories support combined tags, publication dates and duration filters. Iwara offers latest and trending videos, content ratings and a subscriptions feed after sign-in. Filtering by the site's ratings can shorten search pages.
+
+Eporner and Rule34Video offer sorting by duration. Pornhub and PornPics offer chart periods, XVideos lists new uploads, and EroASMR has a top 100. Book18 sorts by views or likes. Gamcore has new releases and charts by period. The itch.io HTML5 chart also includes general-audience games.
+
+91, Huangdou and Huangguo short dramas use the main site first and try mirrors on certain network errors.
+
+SpankBang opens on trending videos by default. If the site denies access to recommendations on your network, you can still try the trending list, the tag directory or search independently.
+
+xHamster and KoreanBJ.club recordings use native playback first. For formats supported only by the site player, the app opens the playback page. In-app downloads are unavailable during web playback.
+
+Shuishi Games supports editor picks, resource updates, tag filters and game search. Resource links open the original download page, where users complete the math challenge and Turnstile (when enabled). The app does not resolve or store temporary file URLs.
+
+On Android, tap the creator on a Pornhub video to browse their full video list. Play all collects every page before playing in site order. Lists and progress are saved locally and can be resumed from the creator page or library.
 
 Folder-based audio uses work cards in browsing and search, with a headphone icon when no cover is available. Open a folder to browse its hierarchy. Joined playback loads audio and subtitles when you select a track; a combined timeline appears once all track durations are known. Brief buffering may occur between tracks.
 
@@ -63,7 +99,7 @@ The selected image is uploaded to a search service only after you start the sear
 | --- | --- |
 | JavBus · JavDB | Work information, preview images, magnets |
 
-Use Search work information on a category page to access its market-ranking providers and additional sites such as JavBus and JavDB. Market information providers offer search, filters and details in the app. Studio works retain their site identity; public catalog searches may be slower. Ranking details prefer the original provider by default, with an option to select another provider. Search can use all sites, the category preference or one site. JAV details offer code copying and copying or opening magnets. Choose detail and search providers in the ranking settings at the top right, separately from content filters. FC2 may require login for search and details.
+Use Search work information on a category page to access its market-ranking providers and additional sites such as JavBus and JavDB. Market information providers offer search, filters and details in the app. Studio works retain their site identity; public catalog searches may be slower. Ranking details prefer the original provider by default, with an option to select another provider. Search can use all sites, the category preference or one site. JAV details offer code copying and copying or opening magnets. Choose detail and search providers in the ranking settings at the top right, separately from content filters. FC2 may require login for search and details. The public FC2 search form no longer offers a type filter.
 
 Only information supplied by the provider is shown; images and magnets may be unavailable. Magnets require a compatible external app; this app does not download torrent content. JavBus may require a VPN or proxy and regional age verification inside the app.
 
@@ -71,9 +107,9 @@ Switch between JavBus and JavDB on the information page; ratings appear when sup
 
 ## Tavern conversations
 
-Browse Chub AI, Character Tavern and RisuRealm, or separately import PNG/JSON character cards, JSON lorebooks and conversation files exported by this app from Saved and conversations. Character Tavern supports sorting, included or excluded tags, token length, lorebook and original-content filters. RisuRealm uses only its public search pages and documented guest download API; it publishes no separate NSFW filter, so original adult markers are preserved.
+Get character cards and lorebooks from Chub AI, Character Tavern and RisuRealm. On the Tavern page you can also import PNG or JSON cards, JSON lorebooks and conversations exported by this app. Character Tavern supports sorting, included or excluded tags, token length, lorebook and original-content filters. RisuRealm uses only its public search pages and documented guest download API; it publishes no separate NSFW filter, so original adult markers are preserved.
 
-Create character cards and world books in the Tavern library, or edit imported resources. AI creation sends your description and the draft being revised to your selected model. Request further changes and review the draft before saving. Test world-book triggers with a sample message. Conversation controls let you edit story memory and inspect the latest prompt from the current visit. Drafts are saved on this device while you edit. Reopen the same resource version to resume. For a world book, you can generate an outline first, request entries in batches and choose which changes to apply. A trigger test shows matching keywords and why other entries were skipped.
+Create cards and lorebooks on the Tavern page using a description or structured fields. Use the library to edit imported resources and manage saved items. AI creation sends your description and the draft being revised to your selected model. Request further changes and review the draft before saving. Test world-book triggers with a sample message. Conversation controls let you edit story memory and inspect the latest prompt from the current visit. Drafts are saved on this device while you edit. Reopen the same resource version to resume. For a world book, you can generate an outline first, request entries in batches and choose which changes to apply. A trigger test shows matching keywords and why other entries were skipped.
 
 Choose a PNG portrait or revise one character field with AI. Import entries from another world book into your draft. The editor keeps the eight previous text revisions. Inspect changed fields, load a revision into the draft, then save. Conversations support speaker selection, tags, notes and story memory. Generating a summary sends messages and existing memory to the selected model. Apply the result to update memory.
 

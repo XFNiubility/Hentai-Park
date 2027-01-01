@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { t } from './i18n.js';
 import { getInternalNavDepth } from './native.js';
 
@@ -10,7 +11,7 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
   const section = kind === 'settings' && params.has('section');
   if (
     !section &&
-    !['domain', 'sites', 'source', 'work', 'read', 'watch', 'channel', 'post', 'album', 'rankings', 'reverse-search', 'history', 'offline', 'tavern', 'logs', 'licenses'].includes(
+    !['domain', 'sites', 'source', 'work', 'channel', 'post', 'album', 'rankings', 'reverse-search', 'history', 'offline', 'tavern', 'logs', 'licenses'].includes(
       kind ?? '',
     )
   ) {
@@ -60,16 +61,38 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
   );
 }
 
-export function DesktopScrollTop() {
+export function DesktopScrollTop({ location = '' }: { location?: string }) {
+  const [visible, setVisible] = useState(false);
+  const path = location.split('?')[0]!.split('#')[0]!;
+  const suppressed = /^\/(?:read|watch|tavern|offline)(?:\/|$)/.test(path);
+
+  useEffect(() => {
+    if (suppressed || typeof window === 'undefined') {
+      setVisible(false);
+      return;
+    }
+    const update = () => {
+      const inShortVideo = Boolean(document.querySelector('[data-short-video]'));
+      setVisible(!inShortVideo && window.scrollY > 360);
+    };
+    update();
+    window.addEventListener('scroll', update, { passive: true });
+    return () => window.removeEventListener('scroll', update);
+  }, [suppressed, location]);
+
+  if (!visible || suppressed) return null;
+
   return (
     <button
       className="desktop-scroll-top"
       type="button"
       aria-label={t('回到顶部')}
       title={t('回到顶部')}
-      onClick={() =>
-        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-      }
+      onClick={() => {
+        // The floating button unmounts as we reach the start of the page.
+        document.getElementById('page-content')?.focus({ preventScroll: true });
+        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      }}
     >
       {t('回到顶部')}
     </button>

@@ -4,7 +4,7 @@
 
 ## 构建与目录
 
-Web 位于 `clients/web`，独立 pnpm workspace，不改变 Android 的 Node 或构建流程。以下命令从仓库根目录执行，需要 Node.js 24.22.3+（24.x）及 pnpm 10.33.2：
+Web 位于 `clients/web`，使用独立 pnpm workspace。从仓库根目录构建需要 Node.js 24.22.3+（24.x）、pnpm 10.33.2、Rust 与对应目标的 C 编译工具链。容器构建在独立的目标架构阶段编译 Rust。
 
 ```sh
 pnpm --dir clients/web install --frozen-lockfile
@@ -12,35 +12,58 @@ pnpm --dir clients/web verify:structure
 pnpm --dir clients/web typecheck
 pnpm --dir clients/web build
 pnpm --dir clients/web --filter @hentai-park/browser-worker exec playwright install chromium
+node clients/web/scripts/test-ranking-voice-navigation.mjs
 pnpm --dir clients/web start
 pnpm --dir clients/web dev
 ```
 
-Linux 原生运行还需 Playwright 系统库，可使用 `playwright install --with-deps chromium`。Dockerfile 已安装匹配锁文件的 Chromium 和系统库，不需要宿主机安装浏览器。镜像目前包含构建工具与完整依赖树，不宣称仅含生产依赖。
+Linux 原生运行还需 Playwright 系统库，可使用 `playwright install --with-deps chromium`。Dockerfile 已安装匹配锁文件的 Chromium 和系统库，不需要宿主机安装浏览器。运行镜像使用生产依赖，由 tini 管理进程。
+
+[Web 检查工作流](../../.github/workflows/web-ci.yml)在构建并安装 Chromium 后执行[回归脚本](../../clients/web/scripts/test-ranking-voice-navigation.mjs)。脚本使用临时数据库、一次性卷密钥和本地演示站点，覆盖备份重放与迁移、榜单、音声及图文导航、无推荐空态和无痕搜索后退。无需启动正式实例或提供用户密钥。
 
 `assets/sources/*.js`、`assets/runtime/park_runtime.js` 是唯一人工维护来源。`build` 生成被忽略的 `clients/web/assets` 副本、polyfill、应用版本和兼容索引，使用真实 SourceHost/QuickJS inspect 计算 manifest 与 SHA-256。插件声明和共享 SDK 原样使用；版本读取根 `pubspec.yaml`。`sources:index` 也重新复制共享资产。启动、开发与 Windows 启动器在产物缺失或共享资产变化时重建，普通 Web 源码修改后执行 `build`。
 
-运行路径从脚本位置确定，`.env` 固定读取 `clients/web/.env`，相对 `DATA_DIR` 和 `DOWNLOAD_DIR` 相对 `clients/web` 解释。默认数据位于 `clients/web/data`。启动器保留项目路径隔离的互斥、Windows Job Object 子进程回收、关闭通知及浏览器自动打开；迁移不会接管来源项目的运行实例。
+索引生成后按 `assets/sources/index.json` 逐个核对官方源的键。缺少任何官方源时构建失败并列出缺失项。其他候选的兼容性结果按索引日志和 `source-rejections.json` 核查。
+
+运行路径从脚本位置确定，`.env` 固定读取 `clients/web/.env`，相对 `DATA_DIR` 和 `DOWNLOAD_DIR` 相对 `clients/web` 解释。默认数据位于 `clients/web/data`。启动器保留项目路径隔离的互斥、Windows Job Object 子进程回收、关闭通知及浏览器自动打开。
+
+构建将工作区锁文件对应的 `park-daemon` 放入 `apps/api/dist/`。实例启动时通过标准输入管道管理子进程寿命，读取它实际绑定的回环端口，每次启动单独生成内部 Bearer 凭据。浏览器继续使用原来同源的会话、CSRF 和 URL。离线内容、文件 Range、酒馆文本版本和历史写入经该通道传输。历史命令在同一 SQLite 事务检查版本，提交进度、实例事件、SSE 修订和幂等回执。离线文件由任务 ID 的 SHA-256 目录及文件资源序号定位。旧客户端草稿保留在相同 origin 的 IndexedDB。
+
+纵向漫画阅读器在上方图片解码改变排版时，会把保存页重新对齐到视口。翻页控件直接写入所选页，滚轮、触摸、键盘或滚动条产生的正文滚动按实际可见页写入。在线章节和离线下载共用这套定位逻辑。
+
+Web 阅读页通过 `preferOffline=true` 优先查找已完成下载。服务端先检查屏蔽规则，再返回候选任务，浏览器通过已有的同源离线接口读取内容。预览、未完成任务和直播沿用在线路径，离线描述或文件读取失败时每章自动回退在线一次。直接打开 `/offline/` 仍只读本地文件，保留分卷播放与手动重试。
 
 所有测试、夹具、截图和验收产物仅放根 `test/`，不纳入 Git。根 `/test/` 规则与 Web 依赖、产物、数据忽略规则必须保留。
 
+存储页按数据所有者清理。首页卡片使用当前浏览器的 IndexedDB，清理封面会删除应用的具名封面缓存，并刷新后续封面请求的 URL。浏览器管理其 HTTP 缓存的实际回收时间。Service Worker 激活时只淘汰旧版应用外壳缓存。单站 Cookie 操作由 API 撤销该站在用的会话，再由插件宿主串行更新对应站点的 Cookie 分区。
+
+发现首页和分区页共享同一站点的推荐列表。如果任一已展开的站点栏仍在读取该列表，收起另一处的站点栏会保留当前请求。最后一处收起时可取消尚未完成的读取。
+
+无痕作品搜索把当前查询保存在 React 页面状态中。路由写浏览器历史前去掉查询词，`hpFrom` 从浏览器当前路径生成。搜索结果页读取内部查询，离页清理搜索快照。搜索框基础样式与焦点规则集中在 [search-box.css](../../clients/web/apps/web/src/search-box.css)。
+
+## 本地构建容器
+
+预构建镜像使用独立的 [compose.yaml](../../clients/web/compose.yaml)。从源码构建时，在仓库根目录执行以下命令。先按[部署说明](../../clients/web/DEPLOYMENT.md)通过环境变量或 `clients/web/.env` 配置凭据及访问地址，不要将凭据写入受 Git 跟踪的文件。
+
+```sh
+docker compose -f clients/web/compose.yaml -f clients/web/compose.build.yaml build
+docker compose -f clients/web/compose.yaml -f clients/web/compose.build.yaml up -d --pull never
+```
+
+第二个文件添加仓库构建上下文并固定本地标签 `hentai-park-web:local`，避免覆盖发布镜像。源码更新后重复上述命令，后续管理同样带上两个文件。
+
 ## 发布流水线
 
-Android 与 Web 使用独立发布入口：`release.yml` 负责 Android，推送与应用版本匹配的 `v*.*.*` 标签或在 main 手动运行 Android Release；`web-release.yml` 负责 Web Docker，需在 main 手动运行并使用 `clients/web/package.json` 的独立 Web 版本。普通 main 提交与 PR 不触发平台检查、Android 构建或 Docker 构建。`check.yml`、`build.yml`、`web-ci.yml`、`web-docker.yml` 仅接受 workflow_call。插件与词包的独立发布流程保持不变。
+独立发布从默认分支手动运行 `web-release.yml`。镜像版本取自 `clients/web/package.json`，与原生客户端独立。工作流先执行 Web 检查，再分别构建 linux/amd64 和 linux/arm64。关闭 `publish` 时只构建，不登录或推送。
 
-Android 发布流程先校验应用版本与发布说明，执行原生检查、Android 构建并创建 GitHub Release。Web 发布流程先执行 Web 检查，再构建并按 `clients/web/package.json` 版本推送 linux/amd64 Docker 镜像，同时更新稳定版本标签和 `latest`。跨 GitHub/Docker Hub 的发布不是原子事务：一端失败时另一端可能已经发布。
+[全平台发布](../DEVELOPMENT.md#跨平台构建与发布)的 `build` 和 `build-and-publish` 模式都并行运行 Web 检查、两个架构的 Docker 构建和原生端构建。候选镜像按摘要推送到两个仓库，不写入版本、提交或 `latest` 标签。即使某个平台随后失败，仓库也可能已收到无标签的镜像。候选运行将运行号、提交、版本、架构及镜像摘要分别保存为 `web-digest-amd64` 和 `web-digest-arm64` 工件，保留 7 天。
 
-构建 job 只有 contents:read，不进入 release 环境；镜像发布 job 单独进入 release 环境获取 Docker Hub 凭据，PR 不可调用发布入口。Web 的第三方 Actions 固定到已核实的提交 SHA，Android 与 Web 仍使用各自 Node 基线。
+通过验包后，`build-and-publish` 自动创建版本标签并读取本次运行的两份镜像摘要，`publish` 则读取指定候选运行的摘要。两种模式都会核对来源并在两个仓库预检双架构索引。缺少工件、元数据不匹配或镜像不可用时停止发布。临时网络故障可重跑失败的作业。如果工件过期或无标签镜像已被清理，须重新构建并验收同一提交，再使用新的运行号及对应的 APK 摘要。
 
-`release` 环境 Secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`（Docker Hub Access Token，具有目标仓库推送权限）；仓库 Variable：`DOCKERHUB_IMAGE`（不含 tag 的 `namespace/repository`）。已有 `release/DOCKERHUB_TOKEN` 由用户配置，本次保留；用户名通过 stdin 配置。若以后通过本机终端输入 Token，必须隐藏输入并通过 stdin 上传，不进入文件或命令参数。替换现有同名值须显式授权。Secret 无法读回，现有 Token 的认证及推送权限要等线上登录步骤验证。
+每个架构只构建一次，按摘要推送到 Docker Hub 和 GitHub Container Registry（GHCR）。两端各自合并架构清单，发布版本号和 `sha-<完整提交号>` 标签。稳定版同时更新两端的 `latest`，体验版须勾选 `prerelease`。工作流逐个核对同名标签的镜像索引和两种 Linux 架构。任一端失败时，全平台发布不会继续创建 GitHub Release。两个仓库的写入独立，重跑前应检查已推送的标签。
 
-正式版本发布 `X.Y.Z` 和 `latest`，每次附加提交 SHA 标签，不再维护 edge。手动发布使用 pubspec.yaml 版本，与 Android Release 一致；标签版本必须匹配 pubspec。Web 标签生成器拒绝普通 push/PR，预发布镜像不会更新 latest；整体发布入口仍遵循原项目的版本规则（目前原生发布工具仅接受稳定 vX.Y.Z）。版本提交须属于 main 历史，其他分支不允许手动发布。
+Docker Hub 使用仓库变量 `DOCKERHUB_IMAGE` 和 `release` 环境中的 `DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`。GHCR 使用小写的 `ghcr.io/<仓库所有者>/<仓库名>`，通过 `GITHUB_TOKEN` 和 `packages: write` 授权。首次推送后检查包的可见性。需要匿名拉取时，将包设为 Public。已有同名包须授予此仓库的 Actions 写权限。
 
-每次发布附加完整 `sha-<40位提交SHA>` tag 及 OCI source/version/revision/license 标签。SHA 标签表示源码提交，镜像 digest 才精确标识构建结果。线上是否可拉取以实际 workflow 运行结果为准；本地静态检查与构建不代表发布成功。
+## 工程文档
 
-## 工程文档与证据
-
-[架构](WEB_ARCHITECTURE.md)、[API](WEB_API.md)、[数据](WEB_DATA.md)、[插件宿主](WEB_PLUGIN_HOST.md)、[浏览器行为](WEB_NATIVE_BEHAVIOR.md)、[功能边界](WEB_FEATURES.md)、[全端 UX 优化方案](WEB_UX_IMPROVEMENT_PLAN.md)。
-
-
-参考阅读：已实际阅读 [JAV-Pilot README](https://github.com/drdon1234/JAV-Pilot) 和[安装说明](https://github.com/drdon1234/JAV-Pilot/blob/main/docs/guide/getting-started.md)，仅借鉴 Compose 优先、发布前本地构建、持久化与升级的文档组织。Web 的 HTTPS、实例凭据、固定非 root 用户、端口及浏览器依赖均依据本项目实现。
+[架构](WEB_ARCHITECTURE.md) · [API](WEB_API.md) · [数据](WEB_DATA.md) · [插件宿主](WEB_PLUGIN_HOST.md) · [浏览器行为](WEB_NATIVE_BEHAVIOR.md) · [功能](WEB_FEATURES.md) · [验证方法](ACCEPTANCE.md)

@@ -1,4 +1,6 @@
 /* xHamster 的页面数据同时覆盖桌面和移动端；播放器地址只做静态解码。 */
+const xhamsterVideoId = '(?:[A-Za-z0-9][A-Za-z0-9_%.-]*-[A-Za-z0-9]{1,32}|xh[A-Za-z0-9]{5,8}|[0-9]{6,10})';
+const xhamsterIdPattern = new RegExp('^' + xhamsterVideoId + '$');
 Park.register({
   i18n: {
     'zh-Hant': {'综合成人视频，支持推荐、搜索和多清晰度播放': '綜合成人影片，支援推薦、搜尋和多畫質播放'},
@@ -9,20 +11,20 @@ Park.register({
     ru: {'综合成人视频，支持推荐、搜索和多清晰度播放': 'Видео для взрослых с рекомендациями, поиском и выбором качества'},
     ar: {'综合成人视频，支持推荐、搜索和多清晰度播放': 'فيديوهات للبالغين مع توصيات وبحث وخيارات جودة متعددة'},
   },
-  key: 'xhamster', name: 'xHamster', version: '0.0.2', minAppVersion: '0.13.6',
+  key: 'xhamster', name: 'xHamster', version: '0.0.5', minAppVersion: '0.13.6',
   type: 'video', category: 'adult', language: 'en', color: '#F15B2A',
   homepage: 'https://xhamster.com', description: '综合成人视频，支持推荐、搜索和多清晰度播放',
   domains: ['xhamster.com'], network: {mode: 'auto', vpnHint: true},
   imageHeaders: {Referer: 'https://xhamster.com/'},
   media: {mode: 'native', scope: 'session', origin: 'https://xhamster.com'},
-  linkPatterns: ['\\b(?:[a-z0-9-]+\\.)*xhamster\\.com/videos/([A-Za-z0-9_%.-]+-[A-Za-z0-9]+)(?:/)?(?:[?#]|$)'],
-  idPattern: '^[A-Za-z0-9][A-Za-z0-9_%.-]*-[A-Za-z0-9]{1,32}$',
+  linkPatterns: ['\\b(?:[a-z0-9-]+\\.)*xhamster\\.com/videos/(' + xhamsterVideoId + ')(?:/)?(?:[?#]|$)'],
+  idPattern: xhamsterIdPattern.source,
   defaultFeed: 'recommended', feeds: [{key: 'recommended', label: '推荐'}, {key: 'latest', label: '最新'}],
   searchHint: '搜索作品名或标签', BASE: 'https://xhamster.com',
 
   validId(value) {
     const id = String(value || '');
-    if (id.length > 500 || !/^[A-Za-z0-9][A-Za-z0-9_%.-]*-[A-Za-z0-9]{1,32}$/.test(id)) {
+    if (id.length > 500 || !xhamsterIdPattern.test(id)) {
       throw Park.error('NOT_FOUND', '影片编号无效');
     }
     let decoded;
@@ -64,7 +66,8 @@ Park.register({
     let data;
     try { data = JSON.parse(match?.[1] || ''); } catch (_) { throw Park.error('PARSE', '成人视频详情解析失败'); }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw Park.error('PARSE', '成人视频详情解析失败');
-    return {data, url: finalUrl.href};
+    const directVideo = doc.querySelector('video.video_container__no-script-video[src]')?.getAttribute('src');
+    return {data, url: finalUrl.href, directVideo};
   },
   items(rows) {
     const items = [], seen = new Set();
@@ -209,7 +212,7 @@ Park.register({
     return !url.hash && /\.(?:m3u8|mp4)$/i.test(url.pathname) ? url.href : '';
   },
   async videos(value) {
-    const id = this.validId(value), referer = this.BASE + '/videos/' + id, {data} = await this.page(referer);
+    const id = this.validId(value), referer = this.BASE + '/videos/' + id, {data, directVideo} = await this.page(referer);
     const infoId = this.itemId(data.xplayerSettings?.videoInfo?.url);
     if (!infoId || infoId.split('-').pop() !== id.split('-').pop()) throw Park.error('PARSE', '媒体数据无效');
     const sources = data.xplayerSettings?.sources, result = [], seen = new Set();
@@ -226,9 +229,27 @@ Park.register({
       add(hls.fallback, 1080, 'hls');
       if (result.length) break;
     }
-    if (!result.length) throw Park.error('PARSE', '媒体数据无效');
+    // 仅取当前详情页明确标记的无脚本播放器，避免把相关推荐的预告片当成正片。
+    if (!result.length && typeof directVideo === 'string') {
+      const file = Park.url.parse(directVideo, referer, ['xhcdn.com']);
+      if (file && !directVideo.includes('#') && /\.mp4$/i.test(file.pathname)) {
+        add(file.href, 0, 'mp4', true);
+      }
+    }
+    if (!result.length) {
+      const encoded = value => typeof value === 'string' && /^[A-Za-z0-9_-]{80,4096}$/.test(value) &&
+        !/^[0-9a-f]+$/i.test(value);
+      const standard = sources?.standard?.h264;
+      if (encoded(sources?.hls?.h264?.url) && Array.isArray(standard) && standard.some(row => encoded(row?.url))) {
+        throw Park.error('UNSUPPORTED', '媒体格式不支持');
+      }
+      throw Park.error('PARSE', '媒体数据无效');
+    }
     if (!result.some(item => item.preferred)) result[0].preferred = true;
     return result;
+  },
+  async webVideo(value) {
+    return {url: this.BASE + '/videos/' + this.validId(value)};
   },
 });
 

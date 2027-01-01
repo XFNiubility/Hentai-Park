@@ -1,8 +1,13 @@
-import {validatePreferences,workCollectionResourceKey,subscriptionResourceKey} from '@hentai-park/domain-model';
+import {nativeCookieJar} from '@hentai-park/source-host';
+// 待恢复的站点账号和配置与宿主文件共享卷外密钥，按字段及站点隔离。
+import {volumeKey} from './data-key.js';
+import {validatePreferences,workCollectionResourceKey} from '@hentai-park/domain-model';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash,randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
+// 导出旧插件的内存快照时也排除退役字段。
+import {stripRetiredFields} from '@hentai-park/source-contract';
 import { validateManifest,isSourceKey,sourceContract } from '@hentai-park/source-contract';
 import type {PluginManifest} from '@hentai-park/source-contract';
 import {normalizeConnectionEndpoint,validateConnectionSecrets} from './tavern-connections.js';
@@ -22,8 +27,8 @@ const maxRows = 100000;
 const sensitive = /(?:password|passwd|secret|credential|authorization|cookie|token|api[_-]?key|private[_-]?key|appLockHash|session)/i;
 const transient = /^(?:mediaAuthorization|mediaToken|signedUrl|signature|hls|lease|leaseOwner|leaseGeneration|verificationHtml|contentBase64|packagePath|pluginPath|script|bodyBase64|__proto__|constructor|prototype)$/i;
 function invalid(field: string): never { throw Object.assign(new Error(`Invalid backup field: ${field}`), { statusCode: 400, code: 'BAD_REQUEST', causeCategory: 'validation', retryable: false }); }
-function object(value: unknown, field: string): Row {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 256)
+function object(value: unknown, field: string, keyLimit = 256): Row {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > keyLimit)
         invalid(field);
     return value as Row;
 }
@@ -177,10 +182,11 @@ const manifest: Validator = (value, field) => {
     return JSON.stringify(parsed);
 };
 const common = { updated_at: timestamp, version: integer };
+const readerModes = ['vertical', 'leftToRight', 'rightToLeft'];
 const tables: Record<string, Table> = {
     sourceRegistry: { table: 'source_registry', key: ['source'], updated: 'updated_at', fields: { source, manifest_json: manifest, enabled: bool, updated_at: timestamp } },
     sourceSettings: { table: 'source_settings', key: ['source'], updated: 'updated_at', fields: { source, settings_json: json, updated_at: timestamp } },
-        works: { table: 'works', key: ['source', 'work_id'], updated: 'updated_at', fields: { source, work_id: identifier, title: (v, f) => text(v, f, 2048) || invalid(f), cover: nullable(stableUrl), media_kind: enumOf([...sourceContract.mediaKinds]), category: required, source_category: nullable(string), summary: nullable(string), source_url: stableUrl, capability_json: capabilities, source_version: nullable(string), content_updated_at:nullable(timestamp), ...common, metadata_json: json } },
+        works: { table: 'works', key: ['source', 'work_id'], updated: 'updated_at', fields: { source, work_id: identifier, reader_mode: nullable(enumOf(readerModes)), title: (v, f) => text(v, f, 2048) || invalid(f), cover: nullable(stableUrl), media_kind: enumOf([...sourceContract.mediaKinds]), category: required, source_category: nullable(string), summary: nullable(string), source_url: stableUrl, capability_json: capabilities, source_version: nullable(string), content_updated_at:nullable(timestamp), ...common, metadata_json: json } },
     chapters: { table: 'chapters', key: ['source', 'work_id', 'chapter_id'], fields: {text_offset:nullable(integer),node_type:nullable(enumOf(['audio','video','subtitle','image','script','other'])),node_metadata_json:json, source, work_id: identifier, chapter_id: identifier, title: (v, f) => text(v, f, 2048) || invalid(f), sort: number, read_state: enumOf(['unread', 'reading', 'read']), page_progress: nullable(integer), video_position: nullable(number), duration: nullable(number), progress_updated_at: nullable(timestamp), version: integer } },
     categories: { table: 'categories', key: ['id'], updated: 'updated_at', fields: { id: identifier, name: required, sort:number, created_at: timestamp, ...common } },
     history: { table: 'history', key: ['scope_key'], updated: 'updated_at', fields: { source, work_id: identifier, chapter_id: nullable(identifier), chapter_title: nullable(string), page: nullable(integer), page_count: nullable(integer), position: nullable(number), updated_at: timestamp, scope_key: resource } },
@@ -199,7 +205,7 @@ const tables: Record<string, Table> = {
     eventReadStates: { table: 'event_read_states', key: ['event_id'], fields: { event_id: identifier, read_at: timestamp } },
     settings: { table: 'app_settings', key: ['key'], updated: 'updated_at', fields: { key: identifier, value_json: json, updated_at: timestamp } },
     accounts: { table: 'source_accounts', key: ['source'], updated: 'updated_at', fields: { source, account_json: (value, field) => jsonValue(value, field, true), updated_at: timestamp } },
-    downloads: { table: 'download_tasks', key: ['task_id'], fields: { recording_json:nullable(json),task_id: resource, source, work_id: identifier, chapter_id: identifier, variant, resource_key: resource, idempotency_key: resource, status: enumOf(['queued', 'running', 'paused', 'completed', 'failed', 'cancelling', 'cancelled']), completed_count: integer, total_count: integer, bytes: integer, speed: nullable(number), failure_code: nullable(required), retry_count: integer, recoverable: bool, created_at: timestamp, ...common } },
+    downloads: { table: 'download_tasks', key: ['task_id'], fields: { line_key:nullable((value,field)=>typeof value==='string' && /^[0-9a-f]{64}$/.test(value) ? value : invalid(field)),recording_json:nullable(json),task_id: resource, source, work_id: identifier, chapter_id: identifier, variant, resource_key: resource, idempotency_key: resource, status: enumOf(['queued', 'running', 'paused', 'completed', 'failed', 'cancelling', 'cancelled']), completed_count: integer, total_count: integer, bytes: integer, speed: nullable(number), failure_code: nullable(required), retry_count: integer, recoverable: bool, created_at: timestamp, ...common } },
 };
 const defaults = ['sourceRegistry', 'sourceSettings', 'works', 'chapters', 'categories', 'history', 'novelNotes', 'tavernAssets', 'tavernEdits', 'tavernConversations','tavernConnections','worldbookTerms', 'library', 'subscriptions', 'subscriptionSeen', 'subscriptionEvents', 'subscriptionEventTargets', 'eventReadStates', 'settings'];
 function includes(value: unknown): string[] {
@@ -208,11 +214,21 @@ function includes(value: unknown): string[] {
     return value as string[];
 }
 function fieldsRow(row: Row, descriptor: Table, name: string): Row {
+    if (name === 'works' && !Object.hasOwn(row, 'reader_mode') && typeof row.metadata_json === 'string') {
+        let metadata: Row;
+        try { metadata = object(JSON.parse(row.metadata_json), 'works.metadata_json'); }
+        catch { return invalid('works.metadata_json'); }
+        if (Object.hasOwn(metadata, 'localReaderMode')) {
+            const { localReaderMode, ...content } = metadata;
+            row = { ...row, reader_mode: localReaderMode, metadata_json: JSON.stringify(content) };
+        }
+    }
     const fields = Object.keys(descriptor.fields);
     if (Object.keys(row).some(key => !fields.includes(key)))
         invalid(name);
     const result: Row = {};
     for (const field of fields) {
+        if (!(field in row) && (name === 'works' && field === 'reader_mode' || name === 'downloads' && field === 'line_key')) continue;
         if (!(field in row))
             invalid(`${name}.${field}`);
         result[field] = descriptor.fields[field]!(row[field], `${name}.${field}`);
@@ -268,37 +284,120 @@ function checkReferences(db: DatabaseSync, name: string, row: Row) {
     if (name === 'eventReadStates')
         require('domain_events', ['event_id'], [row.event_id]);
 }
-function upsert(db: DatabaseSync, descriptor: Table, row: Row) {
+// park-daemon adds independent page and position clocks to file databases.
+// Keep the v1 envelope readable on installations without that extension.
+function hasProgressClocks(db: DatabaseSync) {
+    return db.prepare("SELECT 1 FROM pragma_table_info('chapters') WHERE name='page_updated_ms'").get() !== undefined;
+}
+
+function upsert(db: DatabaseSync, descriptor: Table, row: Row, clocks: boolean) {
     if(['worldbook_term_packs','tavern_connections'].includes(descriptor.table)){
         const key=descriptor.key[0]!,prior=db.prepare(`SELECT * FROM ${descriptor.table} WHERE ${key}=?`).get(String(row[key]));
         if(prior&&String(row.updated_at)>=String(prior.updated_at)){const changed=Object.keys(descriptor.fields).some(field=>![key,'version','updated_at'].includes(field)&&row[field]!==prior[field]);row.version=Math.max(Number(row.version),Number(prior.version)+(changed?1:0));}
     }
     if (descriptor.table === 'chapters') {
         const prior = db.prepare('SELECT * FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(String(row.source), String(row.work_id), String(row.chapter_id)) as Row | undefined;
-        if (prior && String(prior.progress_updated_at ?? '') > String(row.progress_updated_at ?? ''))
-            for (const field of ['read_state', 'page_progress', 'video_position', 'duration', 'text_offset','progress_updated_at'])
-                row[field] = prior[field];
+        const imported = JSON.parse(String(row.node_metadata_json ?? '{}'));
+        const count = Number.isSafeInteger(imported?.progressPageCount) && imported.progressPageCount > 0
+            ? imported.progressPageCount : null;
+        const at = row.progress_updated_at ? Date.parse(String(row.progress_updated_at)) : null;
+        const times = imported?.progressTimes;
+        const validTimes = at != null && times?.at === at && [times.page, times.position].every(
+            v => v == null || (Number.isSafeInteger(v) && v >= 0 && v <= at));
+        const pageTime = validTimes ? times.page ?? null : row.page_progress != null || row.text_offset != null ? at : null;
+        const videoTime = validTimes ? times.position ?? null : row.video_position != null ? at : null;
+        // The current directory owns its title, ordering, type and visibility.
+        if (prior) {
+            if (String(prior.progress_updated_at ?? '') >= String(row.progress_updated_at ?? '')) return;
+            const metadata = JSON.parse(String(prior.node_metadata_json ?? '{}'));
+            if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+                if (count != null) metadata.progressPageCount = count;
+                if (validTimes) metadata.progressTimes = times;
+                else delete metadata.progressTimes;
+            }
+            db.prepare('UPDATE chapters SET read_state=?,page_progress=?,video_position=?,duration=coalesce(?,duration),text_offset=?,progress_updated_at=?,node_metadata_json=?,version=version+1 WHERE source=? AND work_id=? AND chapter_id=?')
+              .run(...[row.read_state,row.page_progress,row.video_position,row.duration,row.text_offset,row.progress_updated_at,
+                  JSON.stringify(metadata),row.source,row.work_id,row.chapter_id] as SQLInputValue[]);
+        } else {
+            const columns = Object.keys(descriptor.fields);
+            db.prepare('INSERT INTO chapters ('+columns.join(',')+') VALUES ('+columns.map(()=>'?').join(',')+')')
+                .run(...columns.map(key=>row[key]) as SQLInputValue[]);
+        }
+        if (clocks) {
+            db.prepare('UPDATE chapters SET page_count=coalesce(?,page_count),page_updated_ms=?,position_updated_ms=? WHERE source=? AND work_id=? AND chapter_id=?')
+                .run(count, pageTime, videoTime, String(row.source), String(row.work_id), String(row.chapter_id));
+        }
+        return;
     }
     if (descriptor.table === 'source_settings' || descriptor.table === 'source_accounts') {
         const field = descriptor.table === 'source_settings' ? 'settings_json' : 'account_json';
         const prior = db.prepare(`SELECT ${field} FROM ${descriptor.table} WHERE source=?`).get(String(row.source)) as Row | undefined;
         if (prior)
-            row[field] = JSON.stringify({ ...object(JSON.parse(String(prior[field])), field), ...object(JSON.parse(String(row[field])), field) });
+            row[field] = JSON.stringify({ ...object(JSON.parse(volumeKey(db).open(field+':'+row.source,String(prior[field]))), field), ...object(JSON.parse(String(row[field])), field) });
+        row[field]=volumeKey(db).seal(field+':'+row.source,String(row[field]));
     }
     if (descriptor.table === 'download_tasks') {
         const prior = db.prepare('SELECT * FROM download_tasks WHERE source=? AND work_id=? AND chapter_id=? AND variant=?').get(String(row.source), String(row.work_id), String(row.chapter_id), String(row.variant));
         if (prior)
             return;
     }
-    const columns = Object.keys(descriptor.fields);
+    const columns = Object.keys(descriptor.fields).filter(column => Object.hasOwn(row, column));
     const update = columns.filter(column => !descriptor.key.includes(column));
     const where = descriptor.updated ? ` WHERE excluded.${descriptor.updated}>=${descriptor.table}.${descriptor.updated}` : '';
     const conflict=update.length?`DO UPDATE SET ${update.map(column => `${column}=excluded.${column}`).join(',')}${where}`:'DO NOTHING';
     db.prepare(`INSERT INTO ${descriptor.table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')}) ON CONFLICT(${descriptor.key.join(',')}) ${conflict}`).run(...columns.map(column => row[column]) as SQLInputValue[]);
 }
 export function exportBackup(db: DatabaseSync, include: string[] = defaults, privateSnapshots?:Record<string,Row>,sourceSettingsSnapshots?:Record<string,{settings:Row;updatedAt:string}>,connectionSecretSnapshots?:TavernConnectionSecretSnapshot[]): Row {
+    return buildBackup(db, include, undefined, privateSnapshots, sourceSettingsSnapshots, connectionSecretSnapshots);
+}
+
+// Use the ordinary Web backup envelope and field validators. Only read the
+// selected conversation and its required assets, never sibling sessions or secrets.
+export function exportConversation(db: DatabaseSync, assetId: string, id: string, version: number): Row {
+    db.exec('SAVEPOINT conversation_export');
+    try {
+        const current = db.prepare('SELECT settings_json,version FROM tavern_conversations WHERE asset_id=? AND conversation_id=?').get(assetId, id);
+        if (!current || current.version !== version) {
+            throw Object.assign(new Error('Conversation changed'), { statusCode: 409, code: 'CONFLICT' });
+        }
+        const settings = JSON.parse(String(tavernSettings(current.settings_json, 'settings_json')));
+        const assets = new Set<string>([assetId, ...settings.castIds ?? [], ...settings.worldbookIds ?? []]);
+        if (settings.speakerId) assets.add(settings.speakerId);
+        const payload = buildBackup(db, ['tavernAssets', 'tavernConversations'], { id, assets: [...assets] });
+        if ((payload.tavernAssets as Row[]).length !== assets.size) invalid('tavernAssets.reference');
+        if (Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024 * 1024 - 4096) invalid('backup.size');
+        return payload;
+    } finally {
+        db.exec('RELEASE conversation_export');
+    }
+}
+
+function buildBackup(db: DatabaseSync, include: string[], conversation?: { id: string; assets: string[] },
+    privateSnapshots?: Record<string,Row>, sourceSettingsSnapshots?: Record<string,{settings:Row;updatedAt:string}>,
+    connectionSecretSnapshots?: TavernConnectionSecretSnapshot[]): Row {
     const selected = includes(include);
+    if (selected.includes('tavernEdits') && db.prepare(
+        'SELECT 1 FROM tavern_edits e LEFT JOIN tavern_assets a ON a.asset_id=e.asset_id WHERE a.asset_id IS NULL LIMIT 1',
+    ).get()) invalid('tavernEdits.reference');
     const payload: Row = { manifest: { format: 'hentai-park-web-backup', version: 1, createdAt: new Date().toISOString(), includes: selected } };
+    const downloadLines: Record<string,string> = Object.create(null);
+    // Older catalogs persisted an empty optional source category on some works.
+    // Repair only the portable copy and prefer the installed source's declared category.
+    const categoryBySource = new Map<string,string>();
+    const portableCategory = (sourceKey:string) => {
+        const cached = categoryBySource.get(sourceKey);
+        if (cached) return cached;
+        const raw = db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(sourceKey)?.manifest_json;
+        let category = 'other';
+        if (typeof raw === 'string') {
+            try {
+                const declared = JSON.parse(raw)?.category;
+                if ((sourceContract.categories as readonly string[]).includes(declared)) category = declared;
+            } catch { /* Removed or unreadable source: retain the work as unclassified. */ }
+        }
+        categoryBySource.set(sourceKey, category);
+        return category;
+    };
     for (const name of selected) {
         if(name==='tavernConnectionSecrets'){
             const stored=db.prepare('SELECT connection_id,secret_cipher FROM tavern_connections').all();
@@ -309,19 +408,43 @@ export function exportBackup(db: DatabaseSync, include: string[] = defaults, pri
         }
         if (name === 'cookies') {
             const rows=privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):db.prepare('SELECT * FROM source_accounts').all() as unknown as Row[];
-            payload.cookies = rows.flatMap(row => { const account = object(JSON.parse(String(row.account_json)), 'account'); return account.cookies === undefined ? [] : [{ source: row.source, cookies: clean(account.cookies, 'cookies', true, true), updated_at: row.updated_at }]; });
+            payload.cookies = rows.flatMap(row => { const account = object(JSON.parse(privateSnapshots?String(row.account_json):volumeKey(db).open('account_json:'+row.source,String(row.account_json))), 'account'); return account.cookies === undefined ? [] : [{ source: row.source, cookies: clean(account.cookies, 'cookies', true, true), updated_at: row.updated_at }]; });
             continue;
         }
         const descriptor = tables[name]!;
-        const rows:Row[] = name==='accounts'&&privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):name==='sourceSettings'&&sourceSettingsSnapshots?Object.entries(sourceSettingsSnapshots).map(([source,state])=>({source,settings_json:JSON.stringify(state.settings),updated_at:state.updatedAt})):db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table}`).all() as unknown as Row[];
+        const clocks = name === 'chapters' && hasProgressClocks(db);
+        const columns = Object.keys(descriptor.fields);
+        if (clocks) columns.push('page_count','page_updated_ms','position_updated_ms');
+        const select = 'SELECT ' + columns.join(',') + ' FROM ' + descriptor.table;
+        const rows:Row[] = conversation && name === 'tavernAssets'
+            ? db.prepare(select + ' WHERE asset_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(conversation.assets))
+            : conversation && name === 'tavernConversations'
+            ? db.prepare(select + ' WHERE conversation_id=?').all(conversation.id)
+            : name==='accounts'&&privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):name==='sourceSettings'&&sourceSettingsSnapshots?Object.entries(sourceSettingsSnapshots).map(([source,state])=>({source,settings_json:JSON.stringify(state.settings),updated_at:state.updatedAt})):db.prepare(select).all() as unknown as Row[];
         payload[name] = rows.filter(row => name !== 'settings' || !String(row.key).startsWith('__') && !sensitive.test(String(row.key))).filter(row => name !== 'eventReadStates' || !!db.prepare('SELECT 1 FROM subscription_events WHERE event_id=?').get(String(row.event_id))).map(row => {
             const result:Row = { ...row };
-            if(name==='sourceSettings'){const manifest=JSON.parse(String(db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(String(row.source))?.manifest_json??'null'));if(!manifest)invalid('sourceSettings.source');result.settings_json=JSON.stringify(ordinarySourceSettings(manifest,JSON.parse(String(row.settings_json)),true));}
+            if (clocks) {
+                const metadata = JSON.parse(String(row.node_metadata_json ?? '{}'));
+                if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+                    if (Number(row.page_count) > 0) metadata.progressPageCount = row.page_count;
+                    metadata.progressTimes = {at: Date.parse(String(row.progress_updated_at)),
+                        page: row.page_updated_ms, position: row.position_updated_ms};
+                    result.node_metadata_json = JSON.stringify(metadata);
+                }
+                delete result.page_count;
+                delete result.page_updated_ms;
+                delete result.position_updated_ms;
+            }
+            if(name==='works' && result.category==='') result.category=portableCategory(String(result.source));
+            if(name==='accounts'&&!privateSnapshots) result.account_json=volumeKey(db).open('account_json:'+row.source,String(row.account_json));
+            if(name==='sourceSettings'&&!sourceSettingsSnapshots) result.settings_json=volumeKey(db).open('settings_json:'+row.source,String(row.settings_json));
+            if(name==='sourceSettings'){const manifest=JSON.parse(String(db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(String(row.source))?.manifest_json??'null'));if(!manifest)invalid('sourceSettings.source');result.settings_json=JSON.stringify(ordinarySourceSettings(manifest,JSON.parse(String(result.settings_json)),true));}
             for (const [key, value] of Object.entries(result)) {
                 if (key.endsWith('_json') && value !== null) {
                     let parsed = JSON.parse(String(value));
                     if (name === 'accounts') {
                         parsed = { ...object(parsed, 'account') };
+                        stripRetiredFields(String(row.source),parsed.data);
                         delete parsed.cookies;
                     }
                     result[key] = key === 'manifest_json'
@@ -341,18 +464,36 @@ export function exportBackup(db: DatabaseSync, include: string[] = defaults, pri
                     }
                 }
             }
-            return fieldsRow(result, descriptor, name);
+            const validated = fieldsRow(result, descriptor, name);
+            if (name === 'works') {
+                // The portable v1 work envelope already has an extensible metadata object.
+                const { reader_mode, ...work } = validated;
+                const metadata = JSON.parse(String(work.metadata_json));
+                return { ...work, metadata_json: JSON.stringify({ ...metadata, localReaderMode: reader_mode }) };
+            }
+            if (name === 'downloads') {
+                if (typeof validated.line_key === 'string') downloadLines[String(validated.task_id)] = validated.line_key;
+                delete validated.line_key;
+            }
+            return validated;
         });
     }
+    if (Object.keys(downloadLines).length) (payload.manifest as Row).downloadLines = downloadLines;
     return payload;
 }
-function connectionPreparations(rows:Row[],input:PreparedTavernConnectionSecret[]|undefined){
+function connectionPreparations(db:DatabaseSync,rows:Row[],input:PreparedTavernConnectionSecret[]|undefined){
     try{validateConnectionSecrets(rows);}catch{invalid('tavernConnectionSecrets');}
     if(!rows.length){if(input?.length)invalid('tavernConnectionSecrets.preparation');return new Map<string,PreparedTavernConnectionSecret>();}
     if(!Array.isArray(input)||input.length!==rows.length)invalid('tavernConnectionSecrets.preparation');
     const prepared=new Map<string,PreparedTavernConnectionSecret>();
     for(const item of input){const row=object(item,'tavernConnectionSecrets.preparation');if(Object.keys(row).some(key=>!['connection_id','secret_cipher','key_endpoint','updated_at','version'].includes(key)))invalid('tavernConnectionSecrets.preparation');const plain=rows.find(value=>value.connection_id===row.connection_id);if(!plain||prepared.has(String(row.connection_id))||row.key_endpoint!==plain.key_endpoint||row.updated_at!==plain.updated_at||row.version!==plain.version||typeof row.secret_cipher!=='string'||row.secret_cipher.length>32768||Boolean(row.secret_cipher)!==Boolean(plain.api_key))invalid('tavernConnectionSecrets.preparation');
-        if(row.secret_cipher){try{const cipher=object(JSON.parse(row.secret_cipher),'cipher');if(Object.keys(cipher).some(key=>!['iv','tag','data'].includes(key))||typeof cipher.iv!=='string'||typeof cipher.tag!=='string'||typeof cipher.data!=='string'||Buffer.from(cipher.iv,'base64').length!==12||Buffer.from(cipher.tag,'base64').length!==16||!Buffer.from(cipher.data,'base64').length)invalid('cipher');}catch{invalid('tavernConnectionSecrets.cipher');}}
+        if(row.secret_cipher){
+            // 在目标实例验证密钥与具体连接的绑定，不能仅检查序列化后的字段形状。
+            const purpose='model:'+JSON.stringify([row.connection_id,row.key_endpoint]);
+            try{
+                if(volumeKey(db).open(purpose,row.secret_cipher)!==plain.api_key)invalid('cipher');
+            }catch{invalid('tavernConnectionSecrets.cipher');}
+        }
         prepared.set(String(row.connection_id),row as unknown as PreparedTavernConnectionSecret);
     }return prepared;
 }
@@ -368,12 +509,15 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
     timestamp(manifestValue.createdAt, 'manifest.createdAt');
     const names = Object.keys(backup).filter(key => key !== 'manifest');
     const selected = includes(names);
+    const clocks = hasProgressClocks(db);
     if (manifestValue.includes !== undefined) {
         const declared = includes(manifestValue.includes);
         if (declared.length !== selected.length || declared.some(name => !selected.includes(name)))
             invalid('manifest.includes');
     }
     const prepared: Record<string, Row[]> = {};
+    const downloadLines = new Map(Object.entries(object(manifestValue.downloadLines === undefined ? {} : manifestValue.downloadLines, 'manifest.downloadLines', maxRows)));
+    if (downloadLines.size && !selected.includes('downloads')) invalid('manifest.downloadLines');
     let total = 0;
     for (const name of selected) {
         const rows = backup[name];
@@ -402,6 +546,13 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
                 result.enabled = 0;
             }
             if (name === 'downloads') {
+                const id = String(result.task_id);
+                if (downloadLines.has(id)) {
+                    const line = downloadLines.get(id);
+                    if (typeof line !== 'string') invalid('manifest.downloadLines');
+                    result.line_key = tables.downloads!.fields.line_key!(line, 'manifest.downloadLines');
+                    downloadLines.delete(id);
+                }
                 result.status = result.status === 'cancelled' ? 'cancelled' : 'failed';
                 result.failure_code = 'BACKUP_FILES_NOT_INCLUDED';
                 result.recoverable = result.recording_json===null?1:0;
@@ -412,7 +563,8 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             return result;
         });
     }
-    const encrypted=connectionPreparations(prepared.tavernConnectionSecrets??[],connectionSecrets);
+    if (downloadLines.size) invalid('manifest.downloadLines');
+    const encrypted=connectionPreparations(db,prepared.tavernConnectionSecrets??[],connectionSecrets);
     const counts: Record<string, number> = {};
     const savepoint = `backup_${randomUUID().replaceAll('-', '')}`;
     db.exec(`SAVEPOINT ${savepoint}`);
@@ -454,11 +606,11 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
                 }
                 else if (name === 'cookies') {
                     const prior = db.prepare('SELECT account_json FROM source_accounts WHERE source=?').get(String(row.source)) as Row | undefined;
-                    const account = prior ? object(JSON.parse(String(prior.account_json)), 'account') : {};
-                    db.prepare('INSERT INTO source_accounts(source,account_json,updated_at) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET account_json=excluded.account_json,updated_at=excluded.updated_at').run(String(row.source), JSON.stringify({ ...account, cookies: row.cookies }), String(row.updated_at));
+                    const account = prior ? object(JSON.parse(volumeKey(db).open('account_json:'+row.source,String(prior.account_json))), 'account') : {};
+                    db.prepare('INSERT INTO source_accounts(source,account_json,updated_at) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET account_json=excluded.account_json,updated_at=excluded.updated_at').run(String(row.source), volumeKey(db).seal('account_json:'+row.source,JSON.stringify({ ...account, cookies: row.cookies })), String(row.updated_at));
                 }
                 else {
-                    if(name!=='subscriptionEvents'||!retainedEvents.has(String(row.event_id)))upsert(db, descriptor!, row);
+                    if(name!=='subscriptionEvents'||!retainedEvents.has(String(row.event_id)))upsert(db, descriptor!, row, clocks);
                     if (name === 'subscriptionEvents' && !db.prepare('SELECT 1 FROM domain_events WHERE event_id=?').get(String(row.event_id))) {
                         const sequence = Number((db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM domain_events').get() as Row).n);
                         const eventVersion = Number((db.prepare("SELECT COALESCE(MAX(event_version),0)+1 AS n FROM domain_events WHERE aggregate_type='subscription' AND aggregate_id=?").get(String(row.subscription_id)) as Row).n);
@@ -506,9 +658,14 @@ export interface BackupPartitionPreview {incoming:number;added:number;replaced:n
 const emptyPreview=():BackupPartitionPreview=>({incoming:0,added:0,replaced:0,retained:0,conflicts:0});
 function mergeSnapshot(db:DatabaseSync,name:string,row:Row):Row|undefined{
     if(name==='tavernConnectionSecrets')return db.prepare('SELECT connection_id,secret_cipher,key_endpoint,updated_at,version FROM tavern_connections WHERE connection_id=?').get(String(row.connection_id)) as Row|undefined;
-    if(name==='cookies'){const record=db.prepare('SELECT account_json,updated_at FROM source_accounts WHERE source=?').get(String(row.source));if(!record)return undefined;const account=object(JSON.parse(String(record.account_json)),'account');return {source:row.source,cookies:account.cookies??null,updated_at:record.updated_at};}
+    if(name==='cookies'){const record=db.prepare('SELECT account_json,updated_at FROM source_accounts WHERE source=?').get(String(row.source));if(!record)return undefined;const account=object(JSON.parse(volumeKey(db).open('account_json:'+row.source,String(record.account_json))),'account');return {source:row.source,cookies:account.cookies??null,updated_at:record.updated_at};}
     const descriptor=tables[name]!;const keys=name==='downloads'?['source','work_id','chapter_id','variant']:descriptor.key;
-    return db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table} WHERE ${keys.map(key=>key+'=?').join(' AND ')}`).get(...keys.map(key=>row[key]) as SQLInputValue[]) as Row|undefined;
+    const stored=db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table} WHERE ${keys.map(key=>key+'=?').join(' AND ')}`).get(...keys.map(key=>row[key]) as SQLInputValue[]) as Row|undefined;
+    if(stored&&(name==='accounts'||name==='sourceSettings')){
+        const field=name==='accounts'?'account_json':'settings_json';
+        stored[field]=volumeKey(db).open(field+':'+row.source,String(stored[field]));
+    }
+    return stored;
 }
 function hasConflict(name:string,before:Row,incoming:Row):boolean{
     const keys=tables[name]?.key??['source'];
@@ -520,18 +677,76 @@ function hasConflict(name:string,before:Row,incoming:Row):boolean{
     });
 }
 /** Read-only snapshot: merge simulation never writes a page, WAL frame or event to the real database. */
-function previewDatabase(db:DatabaseSync):DatabaseSync{
+function previewDatabase(db: DatabaseSync, value: unknown): DatabaseSync {
+    // Prepare a read set, not an entire copy of the user's library. mergeBackup
+    // still performs the normal field, reference and uniqueness checks below.
+    const backup = object(value, 'backup');
+    const rows = (name: string) => Array.isArray(backup[name]) ? backup[name] as Row[] : [];
+    const works = new Map<string, string[]>();
+    const chapters = new Map<string, string[]>();
+    const history = new Map<string, string[]>();
+    let total = 0;
+    for (const name of ['works','chapters','library','history','novelNotes','downloads']) {
+        for (const row of rows(name)) {
+            if (++total > maxRows || !row || typeof row !== 'object') invalid(name);
+            const pair = [String(row.source), String(row.work_id)];
+            works.set(JSON.stringify(pair),pair);
+            if (row.chapter_id != null) {
+                const triple = [...pair,String(row.chapter_id)];
+                chapters.set(JSON.stringify(triple),triple);
+            }
+            if (name === 'history') history.set(String(row.scope_key),[String(row.scope_key)]);
+        }
+    }
+    const targeted = new Map<string, [string, Map<string,string[]>]>([
+        ['works',['source=? AND work_id=?',works]],
+        ['work_collections',['source=? AND work_id=?',works]],
+        ['chapters',['source=? AND work_id=? AND chapter_id=?',chapters]],
+        ['history',['scope_key=?',history]],
+    ]);
+    const includeEvents = ['subscriptionEvents','eventReadStates','subscriptionEventTargets'].some(k=>rows(k).length);
+    const active = new Set(Object.entries(tables).filter(([key])=>rows(key).length).map(([,table])=>table.table));
+    if (includeEvents || rows('subscriptionSeen').length) active.add('subscriptions');
+    if (rows('cookies').length) active.add('source_accounts');
+    if (active.has('source_accounts') || active.has('source_settings') || active.has('subscriptions'))
+        active.add('source_registry');
+    if (rows('tavernConnectionSecrets').length) active.add('tavern_connections');
+    if (rows('tavernConversations').length || rows('tavernEdits').length) active.add('tavern_assets');
+    if (includeEvents) for (const name of ['subscription_events','domain_events','event_outbox']) active.add(name);
+
     const scratch=new DatabaseSync(':memory:');
+    // 预览复制了待恢复的密文，临时库必须用原实例的密钥读取。
+    volumeKey(db).bind(scratch);
     try{scratch.exec('PRAGMA temp_store=MEMORY;PRAGMA journal_mode=MEMORY;PRAGMA foreign_keys=OFF');const names=[...new Set([...Object.values(tables).map(table=>table.table),'domain_events','event_outbox'])];
         for(const table of names){const schema=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table);if(!schema?.sql)invalid('database.schema');scratch.exec(String(schema.sql));}
         scratch.exec('BEGIN');
-        for(const table of names){const columns=(db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Row[]).map(column=>String(column.name));const insert=scratch.prepare(`INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(()=>'?').join(',')})`);for(const row of db.prepare(`SELECT ${columns.join(',')} FROM ${table}`).iterate())insert.run(...columns.map(column=>row[column]) as SQLInputValue[]);}
+        for (const table of names) {
+            const target = targeted.get(table);
+            if (table === 'work_collections' && !rows('library').length) continue;
+            if (!target && !active.has(table)) continue;
+            const columns = db.prepare('PRAGMA table_info(' + table + ')').all().map(row=>String(row.name));
+            const insert = scratch.prepare('INSERT INTO '+table+'('+columns.join(',')+') VALUES('+columns.map(()=>'?').join(',')+')');
+            const select = db.prepare('SELECT '+columns.join(',')+' FROM '+table+(target ? ' WHERE '+target[0] : ''));
+            const copy = (row: Row) => insert.run(...columns.map(column=>row[column]) as SQLInputValue[]);
+            if (target) {
+                for (const params of target[1].values()) {
+                    const row = select.get(...params);
+                    if (row) copy(row);
+                }
+            } else {
+                for (const row of select.iterate()) copy(row);
+            }
+        }
         for(const table of names)for(const index of db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL").all(table))scratch.exec(String(index.sql));
         scratch.exec('COMMIT;PRAGMA foreign_keys=ON');return scratch;
     }catch(error){scratch.close();throw error;}
 }
 export function previewBackupImport(db:DatabaseSync,value:unknown,connectionSecrets?:PreparedTavernConnectionSecret[]){
-    const scratch=previewDatabase(db);const partitions:Record<string,BackupPartitionPreview>={};
+    const partitions:Record<string,BackupPartitionPreview>={};
+    db.exec('SAVEPOINT preview_snapshot');
+    let scratch: DatabaseSync;
+    try { scratch = previewDatabase(db,value); }
+    finally { db.exec('RELEASE preview_snapshot'); }
     try{const result=mergeBackup(scratch,value,(name,before,incoming,after,remapped)=>{const summary=partitions[name]??=emptyPreview();summary.incoming++;if(!before)summary.added++;else if(isDeepStrictEqual(before,after))summary.retained++;else summary.replaced++;if(before&&(remapped||hasConflict(name,before,incoming)))summary.conflicts++;},connectionSecrets);
         for(const name of Object.keys(result.counts))partitions[name]??=emptyPreview();
         const totals=emptyPreview();for(const summary of Object.values(partitions))for(const key of Object.keys(totals) as Array<keyof BackupPartitionPreview>)totals[key]+=summary[key];
@@ -581,34 +796,51 @@ export function encodeParkbak(webBackup: Row): Buffer {
                 id: String(w.work_id),
                 favorite: Boolean(col?.favorite),
                 favoritedAt: toEpochMs(col?.favorited_at),
-                readerMode: null,
+                readerMode: typeof meta.localReaderMode === 'string' && readerModes.includes(meta.localReaderMode) ? readerModes.indexOf(meta.localReaderMode) : null,
                 categories: catNames,
             };
         })
-        .filter((w) => w.favorite || w.categories.length > 0);
-
-    const androidChapters = (Array.isArray(webBackup.chapters) ? (webBackup.chapters as Row[]) : [])
-        .filter((c) => c.source !== '_local' && (c.read_state !== 'unread' || c.progress_updated_at !== null))
-        .map((c) => ({
-            source: String(c.source),
-            workId: String(c.work_id),
-            chapterId: String(c.chapter_id),
-            title: String(c.title),
-            sort: Math.max(0, Math.round(Number(c.sort ?? 0))),
-            read: c.read_state === 'read',
-            lastPage: c.page_progress !== null && c.page_progress !== undefined ? Math.max(0, Math.round(Number(c.page_progress))) : null,
-            pageCount: null,
-            progressUpdatedAt: toEpochMs(c.progress_updated_at),
-            dateRead: c.read_state === 'read' ? toEpochMs(c.progress_updated_at) : null,
-            position: c.video_position !== null && c.video_position !== undefined ? Math.max(0, Math.round(Number(c.video_position) * 1000)) : null,
-            duration: c.duration !== null && c.duration !== undefined ? Math.max(0, Math.round(Number(c.duration) * 1000)) : null,
-            positionUpdatedAt: c.video_position !== null && c.video_position !== undefined ? toEpochMs(c.progress_updated_at) : null,
-        }));
+        .filter((w) => w.favorite || w.categories.length > 0 || w.readerMode !== null);
 
     const worksMap = new Map<string, Row>();
     for (const w of Array.isArray(webBackup.works) ? (webBackup.works as Row[]) : []) {
         worksMap.set(`${w.source}\0${w.work_id}`, w);
     }
+
+    // The shared library uses whole seconds. Only the timestamps use milliseconds.
+    const seconds = (value: unknown) => value == null ? null : Math.max(0, Math.round(Number(value)));
+    const androidChapters = (Array.isArray(webBackup.chapters) ? (webBackup.chapters as Row[]) : [])
+        .filter((c) => c.source !== '_local' && (c.read_state !== 'unread' || c.progress_updated_at !== null))
+        .map((c) => {
+            const novel = worksMap.get(`${c.source}\0${c.work_id}`)?.media_kind === 'novel';
+            const kind = worksMap.get(`${c.source}\0${c.work_id}`)?.media_kind;
+            const metadata = JSON.parse(String(c.node_metadata_json ?? '{}'));
+            const count = metadata?.progressPageCount;
+            const updated = toEpochMs(c.progress_updated_at);
+            const clocks = metadata?.progressTimes;
+            const times = updated != null && clocks?.at === updated && [clocks.page,clocks.position].every(
+                value => value == null || Number.isSafeInteger(value) && value >= 0 && value <= updated) ? clocks : null;
+            const page = novel || c.text_offset != null ? c.text_offset : c.page_progress;
+            return {
+                source: String(c.source),
+                workId: String(c.work_id),
+                chapterId: String(c.chapter_id),
+                title: String(c.title),
+                sort: Math.max(0, Math.round(Number(c.sort ?? 0))),
+                read: c.read_state === 'read',
+                lastPage: page == null ? null : Math.max(0, Math.round(Number(page))),
+                mediaKind: kind ?? (novel || c.text_offset != null ? 'novel' : null),
+                readState: c.read_state,
+                pageCount: Number.isSafeInteger(count) && count > 0 ? count : null,
+                progressUpdatedAt: c.read_state === 'unread' ? updated
+                    : times?.page ?? (c.video_position != null && page == null && c.read_state === 'reading' ? null : updated),
+                dateRead: c.read_state === 'read' ? toEpochMs(c.progress_updated_at) : null,
+                position: seconds(c.video_position),
+                duration: seconds(c.duration),
+                positionUpdatedAt: c.video_position != null ? (times?.position ?? updated)
+                    : c.read_state === 'unread' && (kind === 'video' || kind === 'voice' || times?.position != null) ? updated : null,
+            };
+        });
 
     const androidHistory = (Array.isArray(webBackup.history) ? (webBackup.history as Row[]) : [])
         .filter((h) => h.source !== '_local' && worksMap.has(`${h.source}\0${h.work_id}`))
@@ -629,7 +861,7 @@ export function encodeParkbak(webBackup: Row): Buffer {
                 chapterTitle: h.chapter_title ?? null,
                 page: h.page !== null && h.page !== undefined ? Math.max(0, Math.round(Number(h.page))) : null,
                 pageCount: h.page_count !== null && h.page_count !== undefined ? Math.max(0, Math.round(Number(h.page_count))) : null,
-                position: h.position !== null && h.position !== undefined ? Math.max(0, Math.round(Number(h.position) * 1000)) : null,
+                position: seconds(h.position),
             };
         });
 
@@ -644,9 +876,13 @@ export function encodeParkbak(webBackup: Row): Buffer {
             chapters: androidChapters,
             history: androidHistory,
         },
+        webLibraryVersion: 2,
         webBackup,
     };
-    return gzipSync(Buffer.from(JSON.stringify(parkbak), 'utf8'));
+    // 通用书库与 Web 分区可能重复收录作品，归档解压后也必须满足导入上限。
+    const payload=Buffer.from(JSON.stringify(parkbak),'utf8');
+    if(payload.length>128*1024*1024)throw Object.assign(new Error('Backup too large'),{statusCode:413,code:'BAD_REQUEST',causeCategory:'validation'});
+    return gzipSync(payload);
 }
 
 /** Decode either a gzip `.parkbak` (Android or Web) or a JSON Web backup into a normalized Web backup object. */
@@ -704,10 +940,13 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             catIdByName.set(String(existing.name), String(existing.id));
         }
     }
+    const importedNames = new Set<string>();
     for (const [idx, c] of (Array.isArray(lib.categories) ? (lib.categories as Row[]) : []).entries()) {
         if (!c || typeof c.name !== 'string' || !c.name.trim()) continue;
         const name = c.name.trim().slice(0, 128);
         const id = catIdByName.get(name) ?? `cat-${createHash('sha256').update(name).digest('hex').slice(0, 16)}`;
+        if (importedNames.has(name)) continue;
+        importedNames.add(name);
         catIdByName.set(name, id);
         categories.push({
             id,
@@ -775,8 +1014,11 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     };
 
     for (const w of Array.isArray(lib.works) ? (lib.works as Row[]) : []) {
-        if (!w || typeof w.source !== 'string' || !isSourceKey(w.source) || typeof w.id !== 'string' || !w.id) continue;
+        if (!w || typeof w.source !== 'string' || !isSourceKey(w.source) || typeof w.id !== 'string' || !w.id) invalid('library.works');
         ensureAndroidWork(w.source, w.id, w.item);
+        if (w.readerMode === null || typeof w.readerMode === 'number' && Number.isInteger(w.readerMode) && readerModes[w.readerMode]) {
+            worksMap.get(`${w.source}\0${w.id}`)!.reader_mode = w.readerMode === null ? null : readerModes[w.readerMode];
+        }
         const catNames = Array.isArray(w.categories) ? w.categories.filter((n): n is string => typeof n === 'string') : [];
         const catIds = catNames.map((n) => catIdByName.get(n.trim())).filter((v): v is string => Boolean(v));
         const favAt = w.favorite === true ? fromEpoch(w.favoritedAt, createdAtIso) : null;
@@ -793,12 +1035,13 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     }
 
     for (const h of Array.isArray(lib.history) ? (lib.history as Row[]) : []) {
-        if (!h || typeof h.source !== 'string' || !isSourceKey(h.source) || typeof h.workId !== 'string' || !h.workId) continue;
+        if (!h || typeof h.source !== 'string' || !isSourceKey(h.source) || typeof h.workId !== 'string' || !h.workId) invalid('library.history');
         ensureAndroidWork(h.source, h.workId, h.item);
         const cid = typeof h.chapterId === 'string' && h.chapterId ? h.chapterId : null;
         if (cid) {
             const cKey = `${h.source}\0${h.workId}\0${cid}`;
             if (!chaptersMap.has(cKey)) {
+                const novel = worksMap.get(`${h.source}\0${h.workId}`)?.media_kind === 'novel';
                 chaptersMap.set(cKey, {
                     source: h.source,
                     work_id: h.workId,
@@ -806,10 +1049,10 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
                     title: typeof h.chapterTitle === 'string' && h.chapterTitle ? h.chapterTitle : cid,
                     sort: 0,
                     read_state: 'reading',
-                    page_progress: typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
-                    video_position: typeof h.position === 'number' ? Math.max(0, h.position / 1000) : null,
+                    page_progress: !novel && typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
+                    video_position: typeof h.position === 'number' ? Math.max(0, h.position) : null,
                     duration: null,
-                    text_offset: null,
+                    text_offset: novel && typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
                     node_type: null,
                     node_metadata_json: '{}',
                     progress_updated_at: fromEpoch(h.time, createdAtIso),
@@ -825,7 +1068,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             chapter_title: typeof h.chapterTitle === 'string' ? h.chapterTitle : null,
             page: typeof h.page === 'number' ? Math.max(0, Math.round(h.page)) : null,
             page_count: typeof h.pageCount === 'number' && h.pageCount > 0 ? Math.round(h.pageCount) : null,
-            position: typeof h.position === 'number' ? Math.max(0, h.position / 1000) : null,
+            position: typeof h.position === 'number' ? Math.max(0, h.position) : null,
             updated_at: fromEpoch(h.time, createdAtIso),
             scope_key: scopeKey,
         });
@@ -840,25 +1083,40 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             !c.workId ||
             typeof c.chapterId !== 'string' ||
             !c.chapterId
-        ) {
-            continue;
-        }
-        ensureAndroidWork(c.source, c.workId, { id: c.workId, title: c.workId });
+        ) invalid('library.chapters');
+        // Chapters can outlive their history entry and need not belong to a favorite.
+        ensureAndroidWork(c.source, c.workId, { id: c.workId, title: c.workId, mediaKind: c.mediaKind });
         const cKey = `${c.source}\0${c.workId}\0${c.chapterId}`;
+        const novel = worksMap.get(`${c.source}\0${c.workId}`)?.media_kind === 'novel';
         const updatedEpoch = Math.max(Number(c.progressUpdatedAt ?? 0), Number(c.positionUpdatedAt ?? 0), Number(c.dateRead ?? 0));
+        // Zero is the default on native clients, including explicit unread resets.
+        const kind = c.mediaKind ?? worksMap.get([c.source,c.workId].join('\0'))?.media_kind;
+        const video = Number(c.position) > 0 || (c.positionUpdatedAt != null &&
+            (kind === 'video' || kind === 'voice' || Number(c.duration) > 0 || c.positionUpdatedAt !== c.progressUpdatedAt));
+        const hasPage = Number(c.lastPage) > 0 || (Number(c.pageCount) > 0 && c.lastPage != null);
+        const reading = c.readState === 'reading' || (c.readState !== 'unread' &&
+            (Number(c.lastPage) > 0 || Number(c.position) > 0 ||
+             (video && c.positionUpdatedAt !== c.progressUpdatedAt) ||
+             (hasPage && c.position == null && c.positionUpdatedAt == null)));
+        const state = c.read === true ? 'read' : reading ? 'reading' : 'unread';
+        const page = state !== 'unread' && typeof c.lastPage === 'number' && (!video || hasPage)
+            ? Math.max(0, Math.round(c.lastPage)) : null;
         chaptersMap.set(cKey, {
             source: c.source,
             work_id: c.workId,
             chapter_id: c.chapterId,
             title: typeof c.title === 'string' && c.title ? c.title.slice(0, 2048) : c.chapterId,
             sort: typeof c.sort === 'number' && Number.isFinite(c.sort) ? Math.max(0, c.sort) : 0,
-            read_state: c.read === true ? 'read' : c.lastPage !== null || c.position !== null ? 'reading' : 'unread',
-            page_progress: typeof c.lastPage === 'number' ? Math.max(0, Math.round(c.lastPage)) : null,
-            video_position: typeof c.position === 'number' ? Math.max(0, c.position / 1000) : null,
-            duration: typeof c.duration === 'number' ? Math.max(0, c.duration / 1000) : null,
-            text_offset: null,
+            read_state: state,
+            page_progress: novel ? null : page,
+            video_position: state !== 'unread' && video && typeof c.position === 'number' ? Math.max(0, c.position) : null,
+            duration: video && typeof c.duration === 'number' && c.duration > 0 ? c.duration : null,
+            text_offset: novel ? page : null,
             node_type: null,
-            node_metadata_json: '{}',
+            node_metadata_json: JSON.stringify({
+                progressPageCount: Number.isSafeInteger(c.pageCount) && Number(c.pageCount) > 0 ? c.pageCount : undefined,
+                progressTimes: { at: updatedEpoch, page: c.progressUpdatedAt ?? null, position: video ? c.positionUpdatedAt ?? null : null },
+            }),
             progress_updated_at: updatedEpoch > 0 ? fromEpoch(updatedEpoch, createdAtIso) : null,
             version: 1,
         });
@@ -881,7 +1139,20 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
         }
     }
 
-    const includesList = ['categories', 'works', 'chapters', 'library', 'history', ...(settingsRows.length ? ['settings'] : [])];
+    const cookies: Row[] = [];
+    const nativeSources = raw.sources === undefined ? {} : object(raw.sources, 'sources');
+    for (const [key, files] of Object.entries(object(nativeSources.cookies ?? {}, 'sources.cookies'))) {
+        if (!isSourceKey(key)) invalid('sources.cookies.source');
+        const installed = db?.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(key);
+        const manifest = installed && JSON.parse(String(installed.manifest_json));
+        try {
+            if (manifest) validateManifest(manifest);
+            // Only the installed manifest grants cookie scope; a backup may not authorize its own domains.
+            const jar = nativeCookieJar(files, manifest?.domains ?? []);
+            if (manifest && jar.cookies.length) cookies.push({source:key, cookies:jar, updated_at:createdAtIso});
+        } catch { invalid('sources.cookies'); }
+    }
+    const includesList = ['categories', 'works', 'chapters', 'library', 'history', ...(settingsRows.length ? ['settings'] : []), ...(cookies.length ? ['cookies'] : [])];
     return {
         manifest: {
             format: 'hentai-park-web-backup',
@@ -894,6 +1165,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
         chapters: [...chaptersMap.values()],
         library: libraryRows,
         history: [...historyMap.values()],
+        ...(cookies.length ? {cookies} : {}),
         ...(settingsRows.length ? { settings: settingsRows } : {}),
     };
 }

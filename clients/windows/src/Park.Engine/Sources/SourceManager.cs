@@ -5,8 +5,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Park.Core;
 using Park.Core.Configuration;
 using Park.Core.Diagnostics;
+using Park.Core.Lifecycle;
 using Park.Core.Models;
 using Park.Engine.Network;
 using Park.Engine.Runtime;
@@ -15,54 +17,73 @@ namespace Park.Engine.Sources;
 
 public sealed class InstalledSourceRecord
 {
+    // 卡片可能在插件加载前取得静态清单。保留同版运行时的实际清单，供图片管线按站点读取。
+    internal sealed record ImageSource(string Script, SourceManifest Manifest);
+    internal volatile ImageSource? RuntimeImages;
+    internal readonly SemaphoreSlim ManifestProbe = new(1, 1);
+
     public required string Key { get; init; }
     public required string ScriptPath { get; set; }
     public required string ScriptSha256 { get; set; }
     public required SourceManifest Manifest { get; set; }
+    internal string? DeclaredCategory { get; set; }
+    public string? CategoryOverride { get; internal set; }
     public bool Enabled { get; set; } = true;
     public bool IsBuiltIn { get; init; }
+    public string ReverseSearchCategory { get; init; } = "general";
     public long? LastLatencyMs { get; set; }
 }
+
+public sealed record DetailSectionPage(IReadOnlyList<JsonObject> Items, int Page, bool HasNext, bool Reset, JsonNode? Cursor, JsonArray? Sorts);
+
+public sealed record AlbumPage(IReadOnlyList<JsonObject> Items, int Page, string? Cursor);
 
 /// <summary>
 /// Manages bundled & user-installed source plugins, manifest SHA-256 caching (instant cold launch without executing JS),
 /// per-source atomic install recovery logs (source_install_&lt;key&gt;.json), latency speed-testing (ephemeral order),
 /// and strongly typed invocations (feed, search, detail, chapter, videos, textChapter, reverseSearch).
 /// </summary>
-public sealed class SourceManager
+public sealed partial class SourceManager
 {
     private readonly WebViewJsEngine _js;
     private readonly ParkHttpService _http;
     private readonly SourceCookieStore _cookies;
 
     private readonly ConcurrentDictionary<string, InstalledSourceRecord> _records = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string Hash, SourceManifest Manifest)> _probeManifests = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string Hash, string Code)> _scriptCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, JsonObject> _sourceSettings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, JsonObject> _sourceStore = new(StringComparer.Ordinal);
     private List<string>? _speedSortedKeys;
+    private readonly List<string> _bundledOrder = [];
+    private int _orderRevision;
+    private long _changeVersion;
 
+    public long ChangeVersion => Volatile.Read(ref _changeVersion);
     public nint HostWindowHandle { get; set; }
 
     public event Action? SourcesChanged;
+    public event Action<string>? AccountChanged;
 
     public SourceManager(WebViewJsEngine js, ParkHttpService http, SourceCookieStore cookies)
     {
         _js = js;
         _http = http;
+        _http.SiteRequestHeaders = key => _sourceSettings.TryGetValue(key, out var settings)
+            ? SiteRequests.Headers(settings) : new Dictionary<string, string>();
         _cookies = cookies;
+        SourcesChanged += () => Interlocked.Increment(ref _changeVersion);
     }
 
-    public IReadOnlyList<InstalledSourceRecord> AllSources
+    public IReadOnlyList<InstalledSourceRecord> AllSources => OrderedSources(_speedSortedKeys ?? []);
+    public IReadOnlyList<InstalledSourceRecord> ManualOrder => OrderedSources([]);
+
+    private IReadOnlyList<InstalledSourceRecord> OrderedSources(IEnumerable<string> first)
     {
-        get
-        {
-            var list = _records.Values.ToList();
-            if (_speedSortedKeys is { Count: > 0 } order)
-            {
-                var rank = order.Select((k, idx) => (k, idx)).ToDictionary(x => x.k, x => x.idx, StringComparer.Ordinal);
-                return list.OrderBy(r => rank.TryGetValue(r.Key, out var i) ? i : int.MaxValue).ThenBy(r => r.Manifest.Name).ToList();
-            }
-            return list.OrderBy(r => r.Manifest.Name, StringComparer.OrdinalIgnoreCase).ToList();
-        }
+        var order = first.Concat(AppSettings.Instance.SourceOrder).Concat(_bundledOrder)
+            .Distinct(StringComparer.Ordinal).Select((key, i) => (key, i)).ToDictionary(x => x.key, x => x.i);
+        return _records.Values.OrderBy(r => order.GetValueOrDefault(r.Key, int.MaxValue))
+            .ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
     }
 
     public InstalledSourceRecord? GetSource(string key) =>
@@ -93,8 +114,11 @@ public sealed class SourceManager
             : default;
 
         if (sourcesArr.ValueKind != JsonValueKind.Array) return;
+        var matchingRuntime = indexDoc.RootElement.TryGetProperty("runtimeSha256", out var bundledHash)
+            && bundledHash.ValueEquals(runtimeHash);
 
         var cacheDirty = false;
+        _bundledOrder.Clear();
         foreach (var entry in sourcesArr.EnumerateArray())
         {
             var key = entry.GetProperty("key").GetString() ?? string.Empty;
@@ -103,13 +127,22 @@ public sealed class SourceManager
             var fileRel = entry.TryGetProperty("file", out var fEl) ? fEl.GetString() : $"{key}.js";
             var scriptPath = Path.Combine(sourcesDir, fileRel ?? $"{key}.js");
             if (!File.Exists(scriptPath)) continue;
+            _bundledOrder.Add(key);
 
             var scriptBytes = await File.ReadAllBytesAsync(scriptPath, ct).ConfigureAwait(false);
             var sha = Convert.ToHexStringLower(SHA256.HashData(scriptBytes));
-            var cacheKey = $"{key}:{sha}:{runtimeHash}";
+            var cacheKey = $"v2:{key}:{sha}:{runtimeHash}";
 
             SourceManifest manifest;
-            if (cachedManifests[cacheKey] is JsonObject hitObj)
+            if (matchingRuntime && entry.TryGetProperty("scriptSha256", out var scriptHash) && scriptHash.ValueEquals(sha)
+                && entry.TryGetProperty("manifest", out var bundled) && bundled.ValueKind == JsonValueKind.Object
+                && bundled.TryGetProperty("key", out var manifestKey) && manifestKey.ValueEquals(key))
+            {
+                manifest = SourceManifest.FromJson(JsonNode.Parse(bundled.GetRawText())!.AsObject());
+                // 构建时已对同一运行时和脚本执行过 Park.manifest，首次加载封面无需再次创建 WebView2。
+                _probeManifests[key] = (sha, manifest);
+            }
+            else if (cachedManifests[cacheKey] is JsonObject hitObj)
             {
                 manifest = SourceManifest.FromJson(hitObj);
             }
@@ -122,17 +155,26 @@ public sealed class SourceManager
                 cacheDirty = true;
             }
 
+            if (!IsCompatible(manifest))
+            {
+                _bundledOrder.Remove(key);
+                continue;
+            }
+
             _records[key] = new InstalledSourceRecord
             {
                 Key = key,
                 ScriptPath = scriptPath,
                 ScriptSha256 = sha,
                 Manifest = manifest,
+                ReverseSearchCategory = entry.TryGetProperty("reverseSearchCategory", out var group) ? group.GetString() ?? "general" : "general",
                 Enabled = GetSavedEnabledState(key),
                 IsBuiltIn = true,
             };
         }
 
+        await LoadRepositoriesAsync(ct).ConfigureAwait(false);
+        foreach (var record in _records.Values) ApplyCategory(record);
         if (cacheDirty)
         {
             await AppPaths.WriteTextAtomicAsync(cachePath, cachedManifests.ToJsonString(), ct).ConfigureAwait(false);
@@ -141,14 +183,13 @@ public sealed class SourceManager
         SourcesChanged?.Invoke();
     }
 
-    public void SetSourceEnabled(string key, bool enabled)
+    public async Task SetSourceEnabledAsync(string key, bool enabled)
     {
         if (!_records.TryGetValue(key, out var rec)) return;
-        rec.Enabled = enabled;
-        var st = _sourceSettings.GetOrAdd(key, _ => []);
-        st["__enabled"] = enabled;
-        _ = SaveSourceStateFileAsync(key);
-        if (!enabled) _ = _js.DisposeRuntimeAsync(key);
+        var change = new JsonObject { ["__enabled"] = enabled };
+        await SaveSourceFieldsAsync(key, change, null, updateCache:true);
+        rec.Enabled = GetSavedEnabledState(key);
+        if (!rec.Enabled) await _js.DisposeRuntimeAsync(key);
         SourcesChanged?.Invoke();
     }
 
@@ -158,6 +199,7 @@ public sealed class SourceManager
     /// </summary>
     public async Task RunLatencyTestAsync(CancellationToken ct = default)
     {
+        var revision = Interlocked.Increment(ref _orderRevision);
         var candidates = _records.Values
             .Where(r => r.Enabled && !r.Manifest.Capabilities.MetadataOnly && !r.Manifest.Capabilities.RankingOnly && !r.Manifest.Capabilities.ReverseSearch)
             .ToList();
@@ -168,20 +210,23 @@ public sealed class SourceManager
             await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!Uri.TryCreate(rec.Manifest.Homepage, UriKind.Absolute, out var home))
+                var hash = rec.ScriptSha256;
+                var manifest = await ReadPluginManifestAsync(rec, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (hash != rec.ScriptSha256 || !Uri.TryCreate(manifest.Homepage, UriKind.Absolute, out var home))
                 {
-                    rec.LastLatencyMs = 9999;
-                    return;
+                    return (rec, latency: 9999L);
                 }
                 var sw = Stopwatch.StartNew();
                 using var probeDoc = JsonDocument.Parse(JsonSerializer.Serialize(new { url = home.AbsoluteUri, method = "HEAD", timeout = 6000 }));
-                await _http.SendSourceRequestAsync(rec.Key, rec.Manifest.Domains, "native", probeDoc.RootElement, ct).ConfigureAwait(false);
+                var response = await _http.SendSourceRequestAsync(rec.Key, manifest.Domains, "native", probeDoc.RootElement, ct).ConfigureAwait(false);
                 sw.Stop();
-                rec.LastLatencyMs = sw.ElapsedMilliseconds;
+                return (rec, latency: response.Status is >= 200 and < 400 ? sw.ElapsedMilliseconds : 9999L);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch
             {
-                rec.LastLatencyMs = 9999;
+                return (rec, latency: 9999L);
             }
             finally
             {
@@ -189,15 +234,28 @@ public sealed class SourceManager
             }
         });
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-        _speedSortedKeys = candidates.OrderBy(c => c.LastLatencyMs ?? 9999).Select(c => c.Key).ToList();
+        var measurements = await Task.WhenAll(tasks).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (revision != Volatile.Read(ref _orderRevision)) return;
+        foreach (var (rec, latency) in measurements) rec.LastLatencyMs = latency;
+        _speedSortedKeys = measurements.OrderBy(m => m.latency).ThenBy(m => m.rec.Key, StringComparer.Ordinal)
+            .Select(m => m.rec.Key).ToList();
         SourcesChanged?.Invoke();
     }
 
     public void ResetLatencyOrder()
     {
+        Interlocked.Increment(ref _orderRevision);
         _speedSortedKeys = null;
+        foreach (var rec in _records.Values) rec.LastLatencyMs = null;
         SourcesChanged?.Invoke();
+    }
+
+    public async Task SaveOrderAsync(IReadOnlyList<string> keys)
+    {
+        AppSettings.Instance.SourceOrder = keys;
+        await AppSettings.Instance.FlushAsync().ConfigureAwait(false);
+        ResetLatencyOrder();
     }
 
     public (InstalledSourceRecord Source, string WorkId)? TryResolveDirectInput(string query)
@@ -232,13 +290,65 @@ public sealed class SourceManager
         return null;
     }
 
+    public async Task<IReadOnlyList<FeedChoice>> FilterChoicesAsync(string source, JsonObject request, CancellationToken ct, SiteVerification? resume = null)
+    {
+        var record = RequireSource(source);
+        var response = await InvokeRawAsync(record, "filterOptions", [request.DeepClone()], ct, resume: resume, manualVerification: true);
+        if (response is not JsonArray rows || rows.Count > 500)
+            throw new SourceError("PARSE", "站点返回了无效结果");
+        var choices = new List<FeedChoice>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in rows)
+        {
+            if (row is not JsonObject obj || obj["value"] is not JsonValue raw ||
+                !(raw.TryGetValue<string>(out _) || (raw.TryGetValue<double>(out var n) && double.IsFinite(n))) ||
+                !seen.Add(raw.ToJsonString()) || obj["label"] is not JsonValue text ||
+                !text.TryGetValue<string>(out var label) || string.IsNullOrWhiteSpace(label) ||
+                label.Length > 256 || label.Any(char.IsControl))
+                throw new SourceError("PARSE", "站点返回了无效结果");
+            choices.Add(new FeedChoice(raw, label));
+        }
+        return choices;
+    }
+
+    public async Task<WorkPage> SiteFavoritesAsync(string source, string? folder, int page, string? cursor, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        var request = new JsonObject { ["page"] = page };
+        if (folder != null) request["folder"] = folder;
+        if (cursor != null) request["cursor"] = cursor;
+        var raw = await InvokeRawAsync(rec, "favorites", [request], ct) as JsonObject;
+        if (raw?["items"] is not JsonArray) throw new SourceError("PARSE", "原站互动数据无效");
+        return ParseWorkPage(source, rec.Manifest.Type, raw);
+    }
+
+    public async Task<List<(string Id, string Name)>> SiteFoldersAsync(string source, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        if (rec.Manifest.RawManifest["capabilities"]?["favoriteFolders"]?.GetValue<bool>() != true) return [];
+        var rows = await InvokeRawAsync(rec, "favoriteFolders", [], ct) as JsonArray;
+        if (rows == null) throw new SourceError("PARSE", "原站互动数据无效");
+        return rows.OfType<JsonObject>().Select(row => (row["id"]!.GetValue<string>(),row["name"]!.GetValue<string>())).ToList();
+    }
+
+    public async Task<List<(double Time, int Lane, string Text)>> TimedMessagesAsync(string source, string work, string episode, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        var options = new JsonObject { ["episodeId"] = episode, ["context"] = new JsonObject() };
+        var result = await InvokeRawAsync(rec, "danmaku", [work, options], ct);
+        if (result?["items"] is not JsonArray items) throw new SourceError("PARSE", "原站互动数据无效");
+        return items.OfType<JsonObject>().Select(row => (row["time"]!.GetValue<double>(),
+            row["lane"]!.GetValue<int>(),row["text"]!.GetValue<string>())).ToList();
+    }
+
     public async Task<WorkPage> FetchFeedAsync(
         string sourceKey,
         string? feedKey = null,
         int page = 1,
         string? cursor = null,
         JsonObject? options = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, SiteVerification? resume = null, JsonObject? common = null,
+        Action<WorkPage>? firstBatch = null)
     {
         var rec = RequireSource(sourceKey);
         var effectiveFeed = feedKey
@@ -249,9 +359,114 @@ public sealed class SourceManager
         var req = new JsonObject { ["page"] = page };
         if (!string.IsNullOrEmpty(cursor)) req["cursor"] = cursor;
         if (options is not null) req["options"] = options.DeepClone();
+        if (common is { Count: > 0 }) req["common"] = common.DeepClone();
 
-        var res = await InvokeRawAsync(rec, "feed", [effectiveFeed, req], ct);
-        return ParseWorkPage(sourceKey, rec.Manifest.Type, res as JsonObject);
+        void Preview(JsonArray items)
+        {
+            var prefix = ParseWorkPage(sourceKey, rec.Manifest.Type, new JsonObject { ["items"] = items });
+            if (prefix.Items.Count > 0 && prefix.Items.All(item => !string.IsNullOrWhiteSpace(item.Id)))
+                firstBatch?.Invoke(prefix);
+        }
+        var res = await InvokeRawAsync(rec, "feed", [effectiveFeed, req], ct, resume: resume, manualVerification: true,
+            firstBatch: firstBatch != null && page == 1 && string.IsNullOrEmpty(cursor) && resume == null ? Preview : null).ConfigureAwait(false);
+        return await Task.Run(() => ParseWorkPage(sourceKey, rec.Manifest.Type, res as JsonObject), ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<JsonObject>> SearchSuggestionsAsync(string sourceKey, string keyword,
+        CancellationToken ct = default, ReviewSitePage? review = null, JsonArray? dictionary = null)
+    {
+        var rec = RequireSource(sourceKey);
+        if (!rec.Manifest.Capabilities.SearchSuggestions || string.IsNullOrWhiteSpace(keyword)) return [];
+        var context = new JsonObject { ["dictionary"] = dictionary ?? new JsonArray() };
+        var result = await InvokeRawAsync(rec, "searchSuggestions", [keyword.Trim(), context], ct, review: review) as JsonArray
+            ?? throw new SourceError("PARSE", "站点联想数据无效");
+        if (result.Count > 20) throw new SourceError("PARSE", "站点联想数据无效");
+        var rows = new List<JsonObject>(result.Count);
+        foreach (var node in result)
+        {
+            if (node is not JsonObject row || string.IsNullOrWhiteSpace(row["keyword"]?.ToString()) ||
+                string.IsNullOrWhiteSpace(row["label"]?.ToString()))
+                throw new SourceError("PARSE", "站点联想数据无效");
+            rows.Add(row);
+        }
+        return rows;
+    }
+
+    public async Task<(string Kind, string Source, string Target)> ResolveContentLinkAsync(
+        string sourceKey, string address, CancellationToken token, ReviewSitePage? review, bool currentSiteOnly = false)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var link) || link.Scheme is not ("http" or "https") || link.UserInfo.Length != 0)
+            throw new SourceError("CONFIG", "无法打开原站");
+
+        var sources = AllSources.Where(s => s.Enabled && (!currentSiteOnly || s.Key == sourceKey))
+            .OrderByDescending(s => s.Key == sourceKey);
+        foreach (var record in sources)
+        {
+            // 列表索引仅含启动摘要，当前详情已加载的实际插件才声明作者路由和域名。
+            var manifest = record.Key == sourceKey ? await ReadPluginManifestAsync(record, token) : record.Manifest;
+            if (!OwnsContentUrl(manifest, link)) continue;
+            if (manifest.Capabilities.ResolveContentLink)
+            {
+                var result = await InvokeRawAsync(record, "resolveContentLink", [address], token, review: review) as JsonObject;
+                var type = result?["type"]?.ToString();
+                if (type == "work" && result?["id"]?.ToString() is { Length: > 0 and <= 8192 } id)
+                    return ("work", record.Key, id);
+                if (result != null && Uri.TryCreate(result["url"]?.ToString(), UriKind.Absolute, out var target) && OwnsContentUrl(manifest, target))
+                {
+                    if (type == "search" && manifest.Capabilities.SearchLink)
+                        return (result["authorPlaylist"] is JsonValue flag && flag.TryGetValue<bool>(out var offered) && offered && manifest.Capabilities.Videos
+                            ? "author-playlist" : "search", record.Key, target.AbsoluteUri);
+                    if (type == "external") return ("external", record.Key, target.AbsoluteUri);
+                }
+                // 插件未识别的链接仍走本站静态规则，避免影响画作直达。
+                if (result != null) continue;
+            }
+            if (manifest.Capabilities.Detail)
+            {
+                foreach (var pattern in manifest.LinkPatterns)
+                {
+                    var match = Regex.Match(address, pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(50));
+                    if (!match.Success) continue;
+                    var id = match.Groups.Count > 1 ? match.Groups[1].Value : match.Value;
+                    if (id.Length is > 0 and <= 8192) return ("work", record.Key, id);
+                }
+            }
+        }
+        return ("external", sourceKey, link.AbsoluteUri);
+    }
+
+    // 作者主页、栏目与普通内容链接都必须指向插件声明的本站 HTTPS 地址。
+    private static bool OwnsContentUrl(SourceManifest manifest, Uri url) =>
+        url.Scheme == "https" && url.IsDefaultPort && url.UserInfo.Length == 0 &&
+        manifest.Domains.Any(domain => !string.IsNullOrWhiteSpace(domain) &&
+            (url.IdnHost.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+             url.IdnHost.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase)));
+
+    public async Task<WorkItem> RandomWorkAsync(string source, CancellationToken ct, ReviewSitePage review)
+    {
+        var record = RequireSource(source);
+        if (!record.Manifest.Capabilities.Random) throw new SourceError("UNSUPPORTED", "此站点不支持此操作");
+        var raw = await InvokeRawAsync(record, "random", [new JsonObject()], ct, review: review);
+        string Validate(JsonNode? value)
+        {
+            var text = value is JsonValue v && (v.GetValueKind() is System.Text.Json.JsonValueKind.String or System.Text.Json.JsonValueKind.Number)
+                ? v.ToString() : null;
+            if (string.IsNullOrWhiteSpace(text) || text.Length > 4096 || text.Any(char.IsControl))
+                throw new SourceError("PARSE", "媒体数据无效");
+            return text;
+        }
+        var id = Validate(raw);
+        if (record.Manifest.Capabilities.ResolveLink)
+            id = Validate(await InvokeRawAsync(record, "resolveLink", [id], ct, review: review));
+        return WorkItem.FromJson(source, new JsonObject { ["id"] = id }, record.Manifest.Type);
+    }
+
+    public async Task<WorkPage> SearchLinkAsync(string source, string address, int page, string? cursor, CancellationToken ct = default, ReviewSitePage? review = null, SiteVerification? resume = null)
+    {
+        var record = RequireSource(source);
+        var options = new JsonObject { ["page"] = page, ["cursor"] = cursor };
+        var response = await InvokeRawAsync(record, "searchLink", [address, options], ct, review: review, resume: resume, manualVerification: review == null).ConfigureAwait(false);
+        return await Task.Run(() => ParseWorkPage(source, record.Manifest.Type, response as JsonObject), ct).ConfigureAwait(false);
     }
 
     public async Task<WorkPage> SearchSourceAsync(
@@ -260,9 +475,20 @@ public sealed class SourceManager
         int page = 1,
         string? cursor = null,
         JsonObject? filters = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, ReviewSitePage? review = null, string? category = null,
+        SiteVerification? resume = null, bool manualVerification = false, JsonObject? common = null)
     {
         var rec = RequireSource(sourceKey);
+        if (rec.Manifest.Capabilities.MetadataSearch && !rec.Manifest.Capabilities.Search)
+        {
+            object?[] arguments = category == null ? [keyword] : [keyword, new JsonObject { ["category"] = category }];
+            var rows = await InvokeRawAsync(rec, "metadataSearch", arguments, ct, review: review,
+                resume: resume, manualVerification: manualVerification) as JsonArray
+                       ?? throw new SourceError("PARSE", "作品资料无效");
+            var items = rows.Select(row => WorkItem.FromJson(sourceKey,
+                row as JsonObject ?? throw new SourceError("PARSE", "作品资料无效"), rec.Manifest.Type)).ToList();
+            return new WorkPage(items, [], 1, 1, items.Count, false, null);
+        }
         var req = new JsonObject
         {
             ["keyword"] = keyword,
@@ -270,30 +496,178 @@ public sealed class SourceManager
         };
         if (!string.IsNullOrEmpty(cursor)) req["cursor"] = cursor;
         if (filters is not null) req["filters"] = filters.DeepClone();
+        if (common is { Count: > 0 }) req["common"] = common.DeepClone();
 
-        var res = await InvokeRawAsync(rec, "search", [req], ct);
-        return ParseWorkPage(sourceKey, rec.Manifest.Type, res as JsonObject);
+        var res = await InvokeRawAsync(rec, "search", [req], ct, review: review,
+            resume: resume, manualVerification: manualVerification).ConfigureAwait(false);
+        return await Task.Run(() => ParseWorkPage(sourceKey, rec.Manifest.Type, res as JsonObject), ct).ConfigureAwait(false);
     }
 
-    public async Task<WorkDetail> FetchDetailAsync(string sourceKey, string workId, WorkItem? preview = null, CancellationToken ct = default)
+    public async Task<JsonObject> FetchMetadataAsync(string sourceKey, string workId, CancellationToken ct, ReviewSitePage review,
+        SiteVerification? resume = null, RankingBoard? board = null, string? url = null)
+    {
+        var source = RequireSource(sourceKey);
+        if (!source.Manifest.Capabilities.MetadataOnly && !source.Manifest.Capabilities.MetadataDetail)
+            throw new SourceError("UNSUPPORTED", "站点不支持此功能");
+        if (board != null && (board.Source.Key != sourceKey || board.Kind is "actress" or "seller"))
+            throw new SourceError("CONFIG", "作品资料无效");
+        object?[] args = board == null ? [workId] : [workId, new { board = board.Key, category = board.Category, url }];
+        var result = await InvokeRawAsync(source, "metadataDetail", args, ct, review: review,
+            expectedScript: board?.Script, resume: resume, manualVerification: true) as JsonObject;
+        if (result?["id"]?.ToString() != workId || string.IsNullOrWhiteSpace(result["title"]?.ToString()))
+            throw new SourceError("PARSE", "作品资料无效");
+        return result;
+    }
+
+    public async Task<IReadOnlyList<SiteInteraction>> SiteInteractionsAsync(string sourceKey, string workId, JsonObject action, CancellationToken ct)
+    {
+        var source = RequireSource(sourceKey);
+        if (!source.Manifest.Capabilities.Interaction) throw new SourceError("UNSUPPORTED", "本站未提供原站互动");
+        var rows = await InvokeRawAsync(source, "interaction", [workId, action], ct) as JsonArray;
+        static SourceError Invalid() => new("PARSE", "原站互动数据无效");
+        if (rows is null || rows.Count is < 1 or > 3) throw Invalid();
+        var results = new List<SiteInteraction>();
+        foreach (var node in rows)
+        {
+            if (node is not JsonObject row || row["type"] is not JsonValue key || !key.TryGetValue<string>(out var type)
+                || results.Any(previous => previous.Type == type) || !row.ContainsKey("value")) throw Invalid();
+            bool canUnset = true;
+            if (row.ContainsKey("canUnset") && (row["canUnset"] is not JsonValue flag || !flag.TryGetValue(out canUnset))) throw Invalid();
+            if (type is "like" or "favorite" && row["value"] is JsonValue toggle && toggle.TryGetValue<bool>(out var enabled))
+                results.Add(new(type, enabled, null, canUnset));
+            else if (type == "rating" && row["value"] is null) results.Add(new(type, null, null, canUnset));
+            else if (type == "rating" && row["value"] is JsonValue number && number.TryGetValue<double>(out var rating)
+                && rating is >= 0.5 and <= 5 && rating * 2 == Math.Truncate(rating * 2))
+                results.Add(new(type, null, rating, canUnset));
+            else throw Invalid();
+        }
+        if (action["type"] is JsonValue changed && changed.TryGetValue<string>(out var target))
+        {
+            var accepted = results.FirstOrDefault(row => row.Type == target);
+            if (accepted is null || !(target == "rating" ? accepted.Rating == action["value"]!.GetValue<double>()
+                : accepted.Enabled == action["value"]!.GetValue<bool>())) throw Invalid();
+        }
+        return results;
+    }
+
+    public async Task<WorkDetail> FetchDetailAsync(string sourceKey, string workId, WorkItem? preview = null, CancellationToken ct = default,
+        ReviewSitePage? review = null, SiteVerification? resume = null, bool manualVerification = false)
     {
         var rec = RequireSource(sourceKey);
         object? previewArg = preview is not null && preview.Source == sourceKey && preview.Id == workId
             ? preview.RawJson
             : null;
 
-        var res = await InvokeRawAsync(rec, "detail", [workId, previewArg], ct) as JsonObject
+        var activeManifest = rec.Manifest;
+        var res = await InvokeRawAsync(rec, "detail", [workId, previewArg], ct, loaded: manifest => activeManifest = manifest,
+            review: review, resume: resume, manualVerification: manualVerification).ConfigureAwait(false) as JsonObject
                   ?? throw new SourceError("PARSE", "详情数据无效");
+        return await Task.Run(() => ParseDetail(sourceKey, workId, activeManifest, activeManifest.Capabilities, res), ct).ConfigureAwait(false);
+    }
 
+    public async Task<WorkDetail> FetchSubscriptionPostAsync(string source, string target, string id, CancellationToken ct, ReviewSitePage review)
+    {
+        var rec = RequireSource(source);
+        string? cursor = null;
+        var seen = new HashSet<string>();
+        do
+        {
+            var batch = await InvokeRawAsync(rec, "subscription.posts", [target, new JsonObject { ["cursor"] = cursor }], ct, review: review) as JsonObject;
+            if (batch?["items"] is not JsonArray items) throw new SourceError("PARSE", "帖子数据无效");
+            var post = items.OfType<JsonObject>().FirstOrDefault(item => item["id"]?.ToString() == id);
+            if (post is not null)
+                return ReadPost(rec.Manifest, post);
+            if (batch["hasNext"]?.GetValue<bool>() != true) break;
+            cursor = batch["cursor"]?.ToString();
+            if (string.IsNullOrEmpty(cursor) || !seen.Add(cursor)) throw new SourceError("PARSE", "帖子分页无效");
+        } while (true);
+        throw new SourceError("NOT_FOUND", "帖子不存在");
+    }
+
+    public static WorkDetail ReadPost(SourceManifest manifest, JsonObject entry)
+    {
+        var post = (JsonObject)entry.DeepClone();
+        var id = post["id"]?.ToString() ?? throw new SourceError("PARSE", "帖子数据无效");
+        var blocks = new JsonArray();
+        if (post["text"]?.ToString() is { Length: > 0 } text)
+            blocks.Add(new JsonObject { ["type"] = "text", ["text"] = text });
+        if (post["media"] is JsonArray media)
+            foreach (var item in media.OfType<JsonObject>()) blocks.Add(item.DeepClone());
+        post["blocks"] = blocks;
+        post["mediaKind"] = "article";
+        if (string.IsNullOrWhiteSpace(post["title"]?.ToString())) post["title"] = post["text"]?.ToString().Split('\n')[0] ?? id;
+        return ParseDetail(manifest.Key, id, manifest, manifest.Capabilities, post);
+    }
+
+    public async Task<AlbumPage> FetchAlbumAsync(string sourceKey, JsonObject scope, string? cursor, int page = 1,
+        CancellationToken ct = default, ReviewSitePage? review = null)
+    {
+        var source = RequireSource(sourceKey);
+        if (!source.Manifest.Capabilities.Album)
+            throw new SourceError("UNSUPPORTED", "此站点不支持相册");
+        var request = new JsonObject { ["page"] = Math.Max(1, page), ["cursor"] = cursor };
+        var result = await InvokeRawAsync(source, "subscription.media", [scope, request], ct, review: review) as JsonObject
+                     ?? throw new SourceError("PARSE", "相册数据无效");
+        if (result["items"] is not JsonArray items)
+            throw new SourceError("PARSE", "相册数据无效");
+        var rows = items.OfType<JsonObject>().Select(item => (JsonObject)item.DeepClone()).ToList();
+        string? next = null;
+        if (result["hasNext"]?.GetValue<bool>() == true)
+        {
+            next = result["cursor"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(next) || next == cursor) throw new SourceError("PARSE", "帖子分页无效");
+        }
+        return new AlbumPage(rows, Math.Max(1, page), next);
+    }
+
+    public async Task<byte[]> FetchAlbumPreviewAsync(string sourceKey, JsonObject preview, Park.Engine.Images.ImagePipeline images,
+        CancellationToken ct, bool refresh = false, ReviewSitePage? review = null)
+    {
+        var source = RequireSource(sourceKey);
+        if (!source.Enabled || !source.Manifest.Capabilities.Album) throw new SourceError("UNSUPPORTED", "此站点不支持相册");
+        if (preview["size"] is not JsonValue length || !length.TryGetValue<int>(out var size) || size is < 1 or > 2 * 1024 * 1024 ||
+            preview["cacheKey"]?.GetValue<string>() is not { Length: > 0 and <= 512 } name)
+            throw new SourceError("PARSE", "相册数据无效");
+        var script = source.ScriptSha256;
+        var context = SubscriptionContext(sourceKey);
+        var identity = JsonSerializer.Serialize(new object[] { "album-preview", context, name, size });
+        var bytes = await images.FetchCachedAsync(sourceKey, identity, async () =>
+        {
+            var result = new byte[size];
+            for (var offset = 0; offset < size;)
+            {
+                ct.ThrowIfCancellationRequested();
+                var part = await InvokeRawAsync(source, "subscription.mediaChunk", [preview.DeepClone(), offset], ct,
+                    review: review, expectedScript: script);
+                var count = Math.Min(size - offset, 131072);
+                if (part?["base64"]?.GetValue<string>() is not string encoded || encoded.Length != (count + 2) / 3 * 4 ||
+                    !Convert.TryFromBase64String(encoded, result.AsSpan(offset, count), out var written) || written != count)
+                    throw new SourceError("PARSE", "相册数据无效");
+                offset += written;
+            }
+            if (!Park.Engine.Images.ImagePipeline.IsSupportedImageMagic(result) || SubscriptionContext(sourceKey) != context)
+                throw new SourceError("PARSE", "相册数据无效");
+            return result;
+        }, ct, refresh);
+        ct.ThrowIfCancellationRequested();
+        if (SubscriptionContext(sourceKey) != context) throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        return bytes;
+    }
+
+    private static WorkDetail ParseDetail(string sourceKey, string workId, SourceManifest manifest, SourceCapabilities capabilities, JsonObject res)
+    {
         res["id"] ??= workId;
-        var item = WorkItem.FromJson(sourceKey, res, rec.Manifest.Type);
-        var url = res["url"]?.GetValue<string>() ?? rec.Manifest.Homepage;
+        var item = WorkItem.FromJson(sourceKey, res, manifest.Type);
+        var url = res["url"]?.GetValue<string>() ?? manifest.Homepage;
         var desc = res["description"]?.GetValue<string>() ?? string.Empty;
         var singleChId = res["singleChapterId"]?.GetValue<string>() ?? "_";
 
         var tagGroups = new List<TagGroup>();
-        if (res["tags"] is JsonArray tgArr)
+        if ((res["tags"] ?? res["tagGroups"]) is JsonArray tgArr)
         {
+            var flat = tgArr.OfType<JsonValue>().Select(v => v.TryGetValue<string>(out var s) ? s : "")
+                .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => new TagEntry(s, s)).ToList();
+            if (flat.Count > 0) tagGroups.Add(new TagGroup("", "标签", flat));
             foreach (var g in tgArr.OfType<JsonObject>())
             {
                 var entries = new List<TagEntry>();
@@ -304,53 +678,37 @@ public sealed class SourceManager
                         var tName = t["name"]?.GetValue<string>() ?? string.Empty;
                         var tKw = t["keyword"]?.GetValue<string>() ?? tName;
                         int? tCnt = t["count"] is JsonValue cv && cv.TryGetValue<int>(out var ci) ? ci : null;
-                        if (!string.IsNullOrEmpty(tName)) entries.Add(new TagEntry(tName, tKw, tCnt));
+                        var term=t["searchTerm"] is JsonValue tv && tv.TryGetValue<string>(out var rawTerm) && rawTerm.Length>0 ? rawTerm : null;
+                        if (!string.IsNullOrEmpty(tName)) entries.Add(new TagEntry(tName, tKw, tCnt, t["filters"]?.DeepClone() as JsonObject,term));
                     }
                 }
                 if (entries.Count > 0)
                 {
                     tagGroups.Add(new TagGroup(
-                        g["namespace"]?.GetValue<string>() ?? "tag",
+                        g["namespace"]?.GetValue<string>() ?? "",
                         g["label"]?.GetValue<string>() ?? "标签",
                         entries));
                 }
             }
         }
 
-        List<ChapterInfo>? chapters = null;
-        if (res["chapters"] is JsonArray chArr)
-        {
-            chapters = [];
-            foreach (var ch in chArr.OfType<JsonObject>())
-            {
-                var cid = ch["id"]?.ToString() ?? string.Empty;
-                var ctitle = ch["title"]?.GetValue<string>() ?? cid;
-                if (!string.IsNullOrEmpty(cid)) chapters.Add(new ChapterInfo(cid, ctitle));
-            }
-        }
+        var chapters = ChapterInfo.ReadDirectory(res);
 
-        var thumbs = new List<string>();
-        if (res["thumbnails"] is JsonArray thArr)
-        {
-            foreach (var th in thArr)
-            {
-                if (th is JsonValue v && v.TryGetValue<string>(out var u) && !string.IsNullOrEmpty(u)) thumbs.Add(u);
-                else if (th is JsonObject o && o["url"]?.GetValue<string>() is { Length: > 0 } ou) thumbs.Add(ou);
-            }
-        }
+        var thumbs = ParseThumbnails(res["thumbnails"] as JsonArray);
 
-        var related = new List<WorkItem>();
-        if (res["related"] is JsonArray relArr)
-        {
-            foreach (var r in relArr.OfType<JsonObject>())
-                related.Add(WorkItem.FromJson(sourceKey, r, rec.Manifest.Type));
-        }
+        IReadOnlyList<WorkItem> Recommendations(JsonNode? rows) => rows is JsonArray array
+            ? array.OfType<JsonObject>()
+                .Where(row => !string.IsNullOrWhiteSpace(row["id"]?.ToString()))
+                .Select(row => WorkItem.FromJson(sourceKey, row, manifest.Type))
+                .DistinctBy(work => work.Id).ToList()
+            : [];
+        var related = Recommendations(res["related"]);
 
         var variants = new List<WorkItem>();
         if (res["variants"] is JsonArray varArr)
         {
             foreach (var v in varArr.OfType<JsonObject>())
-                variants.Add(WorkItem.FromJson(sourceKey, v, rec.Manifest.Type));
+                variants.Add(WorkItem.FromJson(sourceKey, v, manifest.Type));
         }
 
         var blocks = new List<ArticleBlock>();
@@ -363,18 +721,82 @@ public sealed class SourceManager
                     bType,
                     b["text"]?.GetValue<string>(),
                     b["url"]?.GetValue<string>(),
-                    b["id"]?.ToString(),
-                    b["preview"]?.GetValue<string>()));
+                    b["id"]?.ToString() ?? b["episodeId"]?.ToString(),
+                    b["preview"]?.GetValue<string>(),
+                    b["blurred"]?.GetValue<bool>() == true));
             }
         }
 
-        return new WorkDetail(item, url, desc, tagGroups, chapters, singleChId, thumbs, related, variants, blocks);
+        var closed = res["commentsAvailable"] is JsonValue flag && flag.TryGetValue<bool>(out var allowed) && !allowed;
+        return new WorkDetail(item, url, desc, tagGroups, chapters, singleChId, thumbs, related, variants, blocks,
+            capabilities.Comments && !closed, capabilities.Related && res["relatedAvailable"]?.GetValue<bool>() != false, capabilities.Thumbnails,
+            res["thumbnailsTotal"] is JsonValue total && total.TryGetValue<int>(out var count) && count >= 0 ? count : null,
+            manifest.OffersSubscription("filter"),manifest.OffersSubscription("work"))
+        {
+            Series = Recommendations(res["series"]),
+            RelatedSections = res["relatedSections"] is JsonArray sections
+                ? sections.OfType<JsonObject>().Select(section => new WorkSection(
+                    section["title"]?.ToString() ?? "", Recommendations(section["items"]))).ToList()
+                : [],
+        };
     }
 
-    public async Task<IReadOnlyList<ChapterPage>> FetchChapterPagesAsync(string sourceKey, string workId, string chapterId, CancellationToken ct = default)
+    private static IReadOnlyList<PageThumbnail> ParseThumbnails(JsonArray? previews)
+    {
+        var pages = new List<PageThumbnail>();
+        if (previews is null) return pages;
+        foreach (var node in previews)
+        {
+            var row = node as JsonObject;
+            var address = row?["url"]?.ToString() ?? (node as JsonValue)?.ToString();
+            if (string.IsNullOrWhiteSpace(address)) continue;
+            int? Number(string key) => row?[key] is JsonValue value && value.TryGetValue<int>(out var n) && n >= 0 ? n : null;
+            pages.Add(new PageThumbnail(Number("index"), address, Number("offsetX") ?? 0, Number("offsetY") ?? 0,
+                Number("width") ?? 0, Number("height") ?? 0));
+        }
+        return pages;
+    }
+
+    public async Task<(IReadOnlyList<PageThumbnail> Items, bool HasNext)> ReadThumbnailPageAsync(
+        WorkDetail detail, int page, CancellationToken token, ReviewSitePage review)
+    {
+        var source = RequireSource(detail.Item.Source);
+        var result = await InvokeRawAsync(source, "thumbnails", [detail.Item.Id, page], token, review: review) as JsonObject;
+        if (result?["thumbnails"] is not JsonArray items) throw new SourceError("PARSE", "站点返回的数据无效");
+        return (ParseThumbnails(items), (bool?)result["hasNext"] == true);
+    }
+
+    public async Task<DetailSectionPage> ReadDetailSectionAsync(WorkDetail work, bool comments, int page, JsonNode? cursor,
+        CancellationToken ct, ReviewSitePage review, string sort = "default", string? parentId = null)
+    {
+        var source = RequireSource(work.Item.Source);
+        if (!(comments ? work.HasComments : work.HasRelated)) throw new SourceError("UNSUPPORTED", "站点不支持此功能");
+        var request = new JsonObject { ["page"] = page };
+        if (cursor is not null) request["cursor"] = cursor.DeepClone();
+        if (comments)
+        {
+            request["sort"] = sort;
+            if (parentId is not null) request["parentId"] = parentId;
+            if (!string.IsNullOrEmpty(work.Url)) request["context"] = new JsonObject { ["url"] = work.Url };
+        }
+        var result = await InvokeRawAsync(source, comments ? "comments" : "related", [work.Item.Id, request], ct, review: review) as JsonObject;
+        if (result?["items"] is not JsonArray items) throw new SourceError("PARSE", "详情数据无效");
+        var rows = items.Select(item => item is JsonObject row && !string.IsNullOrWhiteSpace(row["id"]?.ToString())
+            ? row : throw new SourceError("PARSE", "详情数据无效")).ToList();
+        var next = result["cursor"];
+        return new DetailSectionPage(rows, (int?)result["page"] ?? page,
+            (bool?)result["hasNext"] == true && (next is null || !JsonNode.DeepEquals(next, cursor)),
+            (bool?)result["reset"] == true, next, result["sorts"] as JsonArray);
+    }
+
+    public async Task<IReadOnlyList<ChapterPage>> FetchChapterPagesAsync(string sourceKey, string workId, string chapterId, CancellationToken ct = default,
+        SiteVerification? resume = null, bool manualVerification = false)
     {
         var rec = RequireSource(sourceKey);
-        var res = await InvokeRawAsync(rec, "chapter", [workId, chapterId], ct) as JsonObject
+        // 只保存章节身份，实际请求页面时再让同版脚本解析，避免提前访问整章。
+        var origin = new ChapterImageOrigin(sourceKey, rec.ScriptSha256, workId, chapterId);
+        var res = await InvokeRawAsync(rec, "chapter", [workId, chapterId], ct, expectedScript: origin.Script,
+            resume: resume, manualVerification: manualVerification) as JsonObject
                   ?? throw new SourceError("PARSE", "章节数据无效");
 
         var pages = new List<ChapterPage>();
@@ -415,152 +837,488 @@ public sealed class SourceManager
                     fallbacks,
                     p["width"] is JsonValue wv && wv.TryGetValue<int>(out var wi) ? wi : null,
                     p["height"] is JsonValue hv && hv.TryGetValue<int>(out var hi) ? hi : null,
-                    transform));
+                    transform) { Origin = p["token"] is null ? null : origin });
             }
         }
+        if (pages.Count == 0) throw new SourceError("PARSE", "章节数据无效");
         return pages;
     }
 
-    public async Task<TextChapterData> FetchNovelChapterAsync(string sourceKey, string workId, string chapterId, CancellationToken ct = default)
+    // 输入页码从零开始。重取失效的地址时保留原始 token，让插件按 retry 选择新地址。
+    public async Task<ChapterPage> ResolveComicPageAsync(string sourceKey, string workId, string chapterId, ChapterPage page,
+        int retry, CancellationToken ct, ReviewSitePage? review = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (page.Origin is not { } origin || string.IsNullOrWhiteSpace(page.Token))
+            throw new SourceError("PARSE", "章节数据无效");
+        if (origin.Source != sourceKey || origin.WorkId != workId || origin.ChapterId != chapterId)
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        var record = RequireSource(origin.Source);
+        var request = new
+        {
+            id = origin.WorkId,
+            chapterId = origin.ChapterId == "_" ? null : origin.ChapterId,
+            index = page.Index,
+            token = page.Token,
+            retry,
+        };
+        var result = await InvokeRawAsync(record, "resolveImage", [request], ct,
+            review: review, expectedScript: origin.Script) as JsonObject;
+        ct.ThrowIfCancellationRequested();
+        if (!record.Enabled || record.ScriptSha256 != origin.Script || GetSource(origin.Source) != record)
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        if (result?["url"] is not JsonValue value || !value.TryGetValue<string>(out var url) || string.IsNullOrWhiteSpace(url))
+            throw new SourceError("PARSE", "无效的图片地址");
+        // 插件首次可能给出高端口节点，交给图片管线请求换源，不能直接连接。换源后只接受 HTTPS 443。
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            (!uri.IsDefaultPort && (uri.Port < 1024 || retry != 0)) ||
+            uri.UserInfo.Length > 0 || uri.HostNameType != UriHostNameType.Dns ||
+            PublicAddressValidator.HostInDomains(uri.IdnHost, ["localhost", "local"]))
+            throw new SourceError("CONFIG", "无效的图片地址");
+
+        // 解析结果覆盖本页同名头，图片管线继续校验来源、过滤凭据并合并站点默认头。
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (page.Headers != null)
+            foreach (var header in page.Headers) headers[header.Key] = header.Value;
+        if (result["headers"] is JsonObject supplied)
+            foreach (var (name, header) in supplied)
+                if (header is JsonValue item && item.TryGetValue<string>(out var text)) headers[name] = text;
+        return page with { Url = url, Headers = headers };
+    }
+
+    public async Task<TextChapterData> FetchNovelChapterAsync(string sourceKey, string workId, string chapterId, CancellationToken ct = default,
+        SiteVerification? resume = null, bool manualVerification = false)
     {
         var rec = RequireSource(sourceKey);
-        var res = await InvokeRawAsync(rec, "textChapter", [workId, chapterId], ct) as JsonObject
+        var res = await InvokeRawAsync(rec, "textChapter", [workId, chapterId], ct,
+            resume: resume, manualVerification: manualVerification) as JsonObject
                   ?? throw new SourceError("PARSE", "小说正文无效");
 
         var title = res["title"]?.GetValue<string>() ?? string.Empty;
-        var paragraphs = new List<string>();
-        if (res["paragraphs"] is JsonArray pArr)
+        if (res["paragraphs"] is not JsonArray lines)
+            throw new SourceError("PARSE", "小说正文格式无效");
+
+        var paragraphs = new List<string>(lines.Count);
+        foreach (var line in lines)
         {
-            foreach (var n in pArr)
-                if (n is JsonValue v && v.TryGetValue<string>(out var s))
-                    paragraphs.Add(s);
+            if (line is not JsonValue value || !value.TryGetValue<string>(out var raw))
+                throw new SourceError("PARSE", "小说正文格式无效");
+            var paragraph = raw.Trim();
+            if (paragraph.Length > 0) paragraphs.Add(paragraph);
         }
+        if (paragraphs.Count == 0) throw new SourceError("PARSE", "小说正文为空或受限");
         return new TextChapterData(title, paragraphs);
     }
 
-    public async Task<IReadOnlyList<VideoStream>> FetchVideosAsync(string sourceKey, string workId, string episodeId = "_", CancellationToken ct = default)
+    private async Task<(string Manifest, string Entries)> VideoEntriesAsync(string source, string work, string episode, CancellationToken ct,
+        SiteVerification? resume = null, bool manualVerification = false)
     {
-        var rec = RequireSource(sourceKey);
-        var res = await InvokeRawAsync(rec, "videos", [workId, episodeId], ct) as JsonArray
-                  ?? throw new SourceError("PARSE", "未返回可用视频线路");
-
-        var list = new List<VideoStream>();
-        foreach (var v in res.OfType<JsonObject>())
+        SourceManifest? manifest = null;
+        var result = await InvokeRawAsync(RequireSource(source), "videos", [work, episode], ct, loaded => manifest = loaded,
+            resume: resume, manualVerification: manualVerification);
+        if (result is not JsonArray lines || manifest is null)
+            throw new SourceError("PARSE", "未返回可用视频线路");
+        // 未显式声明域名时，播放核心与目录使用同一份从主页推导的授权范围。
+        var grant = manifest.RawManifest;
+        if (grant["domains"] is null or JsonArray { Count: 0 } && manifest.Domains.Count > 0)
         {
-            var url = v["url"]?.GetValue<string>() ?? string.Empty;
-            if (string.IsNullOrEmpty(url)) continue;
-            var quality = v["quality"] is JsonValue qv && qv.TryGetValue<int>(out var qi) ? qi : 720;
-            var label = v["label"]?.GetValue<string>() ?? $"{quality}P";
-            var format = v["format"]?.GetValue<string>() ?? "mp4";
-            var preferred = v["preferred"]?.GetValue<bool>() ?? false;
-
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (v["headers"] is JsonObject hObj)
-            {
-                foreach (var kv in hObj) if (kv.Value is not null) headers[kv.Key] = kv.Value.ToString();
-            }
-
-            var fallbacks = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-            if (v["fallbackHosts"] is JsonObject fbObj)
-            {
-                foreach (var kv in fbObj)
-                {
-                    if (kv.Value is JsonArray arr)
-                    {
-                        fallbacks[kv.Key] = arr.Select(x => x?.ToString() ?? string.Empty).Where(s => s.Length > 0).ToList();
-                    }
-                }
-            }
-
-            list.Add(new VideoStream(quality, label, url, format, preferred, headers, fallbacks));
+            grant = (JsonObject)grant.DeepClone();
+            grant["domains"] = JsonSerializer.SerializeToNode(manifest.Domains);
         }
-        return list;
+        return (grant.ToJsonString(), lines.ToJsonString());
+    }
+
+    // 网页入口仅用于在线播放，下载和录制仍只使用原生线路。
+    public async Task<(Park.Native.VideoPlayback? Native, Park.Native.Bindings.WebPlayback? Web)> OpenPlayerAsync(
+        string source, string work, string episode, CancellationToken ct,
+        SiteVerification? resume = null)
+    {
+        var record = RequireSource(source);
+        var script = record.ScriptSha256;
+        var caps = record.Manifest.Capabilities;
+        if (resume?.Operation != "webVideo" && (caps.Videos || !caps.WebVideo))
+        {
+            try { return (await OpenVideoAsync(source, work, episode, ct, resume, manualVerification: true).ConfigureAwait(false), null); }
+            catch (SourceError error) when (resume == null && error.Code == "UNSUPPORTED" && caps.WebVideo) { }
+        }
+        ct.ThrowIfCancellationRequested();
+        var entry = await InvokeRawAsync(record, "webVideo", [work, episode], ct, expectedScript: script,
+            resume: resume, manualVerification: true);
+        ct.ThrowIfCancellationRequested();
+        if (entry is not JsonObject || GetSource(source) != record || !record.Enabled || record.ScriptSha256 != script)
+            throw new SourceError("BLOCKED", "访问受限");
+        return (null, Park.Native.Bindings.ParkFfiMethods.HostWebPlayback(entry.ToJsonString()));
+    }
+
+    public async Task<Park.Native.VideoPlayback> OpenVideoAsync(string source, string work, string episode, CancellationToken ct,
+        SiteVerification? resume = null, bool manualVerification = false)
+    {
+        var result = await VideoEntriesAsync(source, work, episode, ct, resume, manualVerification).ConfigureAwait(false);
+        var live = GetSource(source)?.Manifest is { Category: "live", Capabilities.Videos: true };
+        return await Park.Native.VideoPlayback.OpenAsync(new(source, work, live ? "_" : episode), live, result.Manifest, result.Entries,
+            AppPaths.CacheDir, HttpProxy.Instance, AppSettings.Instance.SiteDnsFallback, _js, ct).ConfigureAwait(false);
+    }
+
+    public async Task<Park.Native.Bindings.HostLiveRecording> RenewLiveCaptureAsync(WorkItem work, Park.Native.Bindings.HostVideoLine selected, string directory, CancellationToken ct)
+    {
+        // A second explicit Start requires a new plugin grant. Never retry an expired signed URL in the background.
+        var r=await VideoEntriesAsync(work.Source,work.Id,"_",ct).ConfigureAwait(false);
+        return await Task.Run(()=>{
+            using var request=new Park.Native.Bindings.Request();using var hook=ct.Register(request.Cancel);ct.ThrowIfCancellationRequested();
+            using var grant=Park.Native.Bindings.ParkFfiMethods.HostLiveLines(new(work.Source,work.Id,"_"),r.Manifest,r.Entries,AppPaths.CacheDir,HttpProxy.Instance,Park.Native.WindowsTrust.Roots(),AppSettings.Instance.SiteDnsFallback,_js,request);
+            using var store=Park.Native.Bindings.ProgressStore.OpenWindowsDatabase(AppPaths.DatabaseFile);
+            var match = grant.HostOptions().FirstOrDefault(line => line.Label == selected.Label && line.Quality == selected.Quality)
+                ?? throw new InvalidOperationException();
+            return grant.CreateHostRecording(store, match.Indices[0], work.Title, directory, request);
+        },ct).ConfigureAwait(false);
+    }
+
+    public async Task<Park.Native.Bindings.VideoLines> DownloadLinesAsync(WorkItem work, ChapterInfo episode, CancellationToken ct)
+    {
+        var result = await VideoEntriesAsync(work.Source, work.Id, episode.Id, ct).ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            using var request = new Park.Native.Bindings.Request();
+            using var registration = ct.Register(request.Cancel);
+            ct.ThrowIfCancellationRequested();
+            return Park.Native.Bindings.ParkFfiMethods.HostEpisodeLines(new(work.Source, work.Id, episode.Id),
+                result.Manifest, result.Entries, AppPaths.CacheDir, HttpProxy.Instance, Park.Native.WindowsTrust.Roots(), AppSettings.Instance.SiteDnsFallback, _js, request);
+        }, ct).ConfigureAwait(false);
+    }
+
+    private sealed record ReverseOrigin(string Key, string Script, CancellationToken Session);
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Park.Native.Bindings.ReverseCandidates, ReverseOrigin> _reverseOrigins = new();
+
+    public async Task<Park.Native.Bindings.ReverseCandidates> ReverseImageAsync(string key, byte[] png, CancellationToken ct)
+    {
+        var rec = RequireSource(key);
+        if (!rec.Enabled || !rec.Manifest.Capabilities.ReverseSearch)
+            throw new SourceError("UNSUPPORTED", "本站不支持反搜");
+        if (png.Length > 1_800_000 || !png.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+            throw new SourceError("CONFIG", "图片无法处理");
+        var script = rec.ScriptSha256;
+        var origin = new ReverseOrigin(key, script, _cookies.Session(key));
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct, origin.Session);
+        var result = await InvokeRawAsync(rec, "reverseSearch", [new { mimeType = "image/png", base64 = Convert.ToBase64String(png) }],
+            session.Token, expectedScript: script);
+        ct.ThrowIfCancellationRequested();
+        if (result is JsonObject obj && obj.ContainsKey("browser"))
+        {
+            if (obj["browser"] is not JsonObject spec || !rec.Enabled || rec.ScriptSha256 != script)
+                throw new SourceError("CONFIG", "反搜服务返回无效数据");
+            var page = await _js.ReverseImagePageAsync(rec.Manifest, spec, png, HostWindowHandle, session.Token);
+            result = await InvokeRawAsync(rec, "reverseSearchResult", [page], session.Token, expectedScript: script);
+            session.Token.ThrowIfCancellationRequested();
+        }
+        session.Token.ThrowIfCancellationRequested();
+        var candidates = Park.Native.Bindings.ReverseCandidates.Parse(result?.ToJsonString() ?? "null");
+        _reverseOrigins.Add(candidates, origin);
+        return candidates;
+    }
+
+    public async Task<Park.Native.Bindings.ReverseCandidates> NextReverseBatchAsync(string key,
+        Park.Native.Bindings.ReverseCandidates candidates, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_reverseOrigins.TryGetValue(candidates, out var origin) || origin.Key != key ||
+            origin.Session != _cookies.Session(key) || candidates.ContinuationJson() is not string continuation)
+            throw new SourceError("CANCELLED", "已取消");
+        var rec = RequireSource(key);
+        if (!rec.Enabled || rec.ScriptSha256 != origin.Script) throw new SourceError("CANCELLED", "已取消");
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct, origin.Session);
+        var result = await InvokeRawAsync(rec, "reverseSearchMore", [JsonNode.Parse(continuation), new { batchSize = 20 }],
+            session.Token, expectedScript: origin.Script);
+        session.Token.ThrowIfCancellationRequested();
+        var next = candidates.NextBatch(result?.ToJsonString() ?? "null");
+        _reverseOrigins.Add(next, origin);
+        return next;
     }
 
     public Task HandleRuntimePersistAsync(string sourceKey, JsonObject storeData, bool flush)
     {
-        _sourceStore[sourceKey] = (JsonObject)storeData.DeepClone();
-        return SaveSourceStateFileAsync(sourceKey);
+        var store = (JsonObject)storeData.DeepClone();
+        _sourceStore[sourceKey] = store;
+        return SaveSourceFieldsAsync(sourceKey, null, store);
     }
 
-    public Task<JsonObject> ExportBackupJsonAsync(bool includeCredentials)
+    public async Task<SourceManifest> ReadPluginManifestAsync(InstalledSourceRecord source, CancellationToken ct)
     {
-        var root = new JsonObject();
-        var settingsMap = new JsonObject();
-        foreach (var (k, v) in _sourceSettings)
-            settingsMap[k] = v.DeepClone();
-        root["settings"] = settingsMap;
+        ct.ThrowIfCancellationRequested();
+        var hash = source.ScriptSha256;
+        if (_probeManifests.TryGetValue(source.Key, out var cached) && cached.Hash == hash) return cached.Manifest;
 
-        if (includeCredentials)
+        // 冷启从历史或收藏同时请求多张封面时，只为当前站点创建一次预览。
+        // 等待者可单独取消。首个请求取消后由下一个仍有效的请求接续。
+        await source.ManifestProbe.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            var dataMap = new JsonObject();
-            foreach (var (k, v) in _sourceStore)
-                dataMap[k] = v.DeepClone();
-            root["data"] = dataMap;
-            root["cookies"] = _cookies.ExportAll();
+            if (hash != source.ScriptSha256 || GetSource(source.Key) != source)
+                throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+            if (_probeManifests.TryGetValue(source.Key, out cached) && cached.Hash == hash) return cached.Manifest;
+            var script = await File.ReadAllTextAsync(source.ScriptPath, ct).ConfigureAwait(false);
+            var probe = await _js.ProbeScriptAsync(script, HostWindowHandle, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (probe.Key != source.Key || hash != source.ScriptSha256 || GetSource(source.Key) != source)
+                throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+            if (!IsCompatible(probe.Manifest)) throw new SourceError("INCOMPATIBLE", "插件与当前本体版本不兼容");
+            _probeManifests[source.Key] = (hash, probe.Manifest);
+            return probe.Manifest;
         }
-        return Task.FromResult(root);
+        finally { source.ManifestProbe.Release(); }
     }
 
-    public async Task<int> ImportBackupJsonAsync(JsonObject sourcesObj, CancellationToken ct = default)
+    private static bool IsCompatible(SourceManifest manifest)
     {
-        var count = 0;
-        if (sourcesObj["settings"] is JsonObject settingsMap)
-        {
-            foreach (var (k, v) in settingsMap)
-            {
-                if (v is JsonObject obj)
-                {
-                    _sourceSettings[k] = (JsonObject)obj.DeepClone();
-                    await SaveSourceStateFileAsync(k, ct).ConfigureAwait(false);
-                    count++;
-                }
-            }
-        }
+        if (!Version.TryParse(manifest.MinAppVersion, out var minimum) || minimum > Version.Parse(PublicContract.AppVersion)) return false;
+        if (manifest.MaxAppVersion is null) return true;
+        return Version.TryParse(manifest.MaxAppVersion, out var maximum) && maximum > minimum && Version.Parse(PublicContract.AppVersion) < maximum;
+    }
 
-        if (sourcesObj["data"] is JsonObject dataMap)
-        {
-            foreach (var (k, v) in dataMap)
-            {
-                if (v is JsonObject obj)
-                {
-                    _sourceStore[k] = (JsonObject)obj.DeepClone();
-                    await SaveSourceStateFileAsync(k, ct).ConfigureAwait(false);
-                }
-            }
-        }
+    // 插件初始化可能改变图片设置。优先使用当前运行时的结果，不用它覆盖设置页的独立探测清单。
+    public async Task<SourceManifest> ReadImageManifestAsync(SourceManifest source, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var record = RequireSource(source.Key);
+        var script = record.ScriptSha256;
+        SourceManifest? Loaded() => record.RuntimeImages is { } images && images.Script == script ? images.Manifest : null;
+        if (Loaded() is { } live) return live;
+        var preview = await ReadPluginManifestAsync(record, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (GetSource(source.Key) != record || record.ScriptSha256 != script)
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        return Loaded() ?? preview;
+    }
 
-        if (sourcesObj["cookies"] is JsonObject cookieMap)
+    public JsonObject PluginSettings(string key) =>
+        _sourceSettings.TryGetValue(key, out var settings) ? (JsonObject)settings.DeepClone() : new JsonObject();
+
+    public async Task<JsonObject> AccountStatusAsync(InstalledSourceRecord source, string hash, CancellationToken ct)
+    {
+        if (!ReferenceEquals(GetSource(source.Key),source) || !source.Enabled)
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        var result = await InvokeRawAsync(source, "account.status", [], ct, expectedScript: hash);
+        if (result is not JsonObject status || status["loggedIn"] is not JsonValue flag || !flag.TryGetValue<bool>(out _))
+            throw new SourceError("PARSE", "账号状态无效");
+        return status;
+    }
+
+    public async Task<JsonObject> ChangeAccountAsync(InstalledSourceRecord source, string hash, JsonObject? fields, CancellationToken ct)
+    {
+        var manifest = await ReadPluginManifestAsync(source, ct);
+        if (!ReferenceEquals(GetSource(source.Key),source) || !source.Enabled || source.ScriptSha256 != hash)
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        if (manifest.RawManifest["account"] is not JsonObject account)
+            throw new SourceError("UNSUPPORTED", "本站不支持此操作");
+        if (fields is not null)
         {
-            foreach (var (k, v) in cookieMap)
-            {
-                if (v is JsonArray arr && _records.TryGetValue(k, out var rec))
-                {
-                    await _cookies.ImportValidatedAsync(k, arr, rec.Manifest.Domains, ct).ConfigureAwait(false);
-                }
-            }
+            var allowed = (account["fields"] as JsonArray)?.OfType<JsonObject>().Select(f => f["key"]?.ToString()).ToHashSet();
+            if (allowed is null || fields.Count == 0 || fields.Any(f => !allowed.Contains(f.Key)))
+                throw new SourceError("CONFIG", "账号状态无效");
         }
-        return count;
+        await InvokeRawAsync(source, fields is null ? "account.logout" : "account.login",
+            fields is null ? [] : [fields], ct, expectedScript: hash);
+        await WaitForWritesAsync();
+        AccountChanged?.Invoke(source.Key);
+        return await AccountStatusAsync(source, hash, ct);
+    }
+
+    public async Task SavePluginSettingsAsync(InstalledSourceRecord source, string hash, JsonObject changes)
+    {
+        if (hash != source.ScriptSha256 || !_probeManifests.TryGetValue(source.Key, out var probe) ||
+            probe.Hash != hash || changes.Any(p => p.Key.StartsWith("__", StringComparison.Ordinal) ||
+                p.Key == "managedAccount" && probe.Manifest.RawManifest["account"]?["managedAccount"]?.GetValue<bool>() == true ||
+                !probe.Manifest.Settings.Any(option => option.Key == p.Key)))
+            throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+        var settings = PluginSettings(source.Key);
+        foreach (var (key, value) in changes) settings[key] = value?.DeepClone();
+        SiteRequests.Headers(settings);
+        if (changes["siteCookieImport"] is JsonValue raw && raw.GetValue<string>() is { Length: > 0 } cookie)
+        {
+            var origins = new[] { probe.Manifest.Homepage, probe.Manifest.RawManifest["media"]?["origin"]?.GetValue<string>() };
+            var homepage = origins.Select(raw => Uri.TryCreate(raw, UriKind.Absolute, out var uri) ? uri : null)
+                .FirstOrDefault(uri => uri?.Scheme == "https" && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
+                    PublicAddressValidator.HostInDomains(uri.Host, probe.Manifest.Domains))
+                ?? throw new SourceError("CONFIG", "站点设置无效");
+            var values = SiteRequests.Cookies(cookie);
+            await _cookies.ImportCookiesAsync(source.Key, homepage, values);
+            AccountChanged?.Invoke(source.Key);
+        }
+        var saved = (JsonObject)changes.DeepClone();
+        saved.Remove("siteCookieImport");
+        if (saved.Count > 0) await SaveSourceFieldsAsync(source.Key, saved, null, updateCache: true);
+    }
+
+    private void UpdateSettingsCache(string key, JsonObject changes)
+    {
+        _sourceSettings.AddOrUpdate(key, _ =>
+        {
+            var initial = new JsonObject();
+            ApplySourceFields(initial, changes);
+            return initial;
+        }, (_, old) =>
+        {
+            var next = (JsonObject)old.DeepClone();
+            ApplySourceFields(next, changes);
+            return next;
+        });
+    }
+
+    private readonly SerialExecutor stateWrites = new();
+    public Task WaitForWritesAsync() => stateWrites.Settled;
+
+    public string BackupRegistry()
+    {
+        var registry=new JsonObject();
+        var order=0;
+        foreach(var source in AllSources)
+            registry[source.Key]=new JsonObject {
+                ["key"]=source.Key,["enabled"]=source.Enabled,["order"]=order++,["origin"]=source.IsBuiltIn?"official":"file",
+                ["domains"]=JsonSerializer.SerializeToNode(source.Manifest.Domains)
+            };
+        return registry.ToJsonString();
+    }
+
+    public async Task ReloadStateAsync()
+    {
+        foreach(var key in _records.Keys) await _js.DisposeRuntimeAsync(key);
+        _sourceSettings.Clear();
+        _sourceStore.Clear();
+        await LoadPersistedSourceStatesAsync(CancellationToken.None);
+        foreach(var record in _records.Values) record.Enabled=GetSavedEnabledState(record.Key);
+        SourcesChanged?.Invoke();
     }
 
     private InstalledSourceRecord RequireSource(string key) =>
         _records.TryGetValue(key, out var rec) ? rec : throw new SourceError("CONFIG", "站点未安装");
 
-    private async Task<JsonNode?> InvokeRawAsync(InstalledSourceRecord rec, string method, object?[] args, CancellationToken ct)
+    public async Task<string> NormalizeSubscriptionAsync(string key, string dimension, string input, CancellationToken ct,
+        ReviewSitePage? review = null, SiteVerification? resume = null)
+    {
+        var result = await ResolveSubscriptionTargetAsync(key, dimension, input, ct, review, resume);
+        return result.Id;
+    }
+
+    public async Task<(string Id, string Label)> ResolveSubscriptionTargetAsync(string key, string dimension, string input,
+        CancellationToken ct, ReviewSitePage? review = null, SiteVerification? resume = null)
+    {
+        var source = RequireSource(key);
+        if (!source.Enabled) throw new SourceError("CONFIG", "站点未启用");
+        var normalized = await InvokeRawAsync(source, "updateSubscriptions.normalize", [dimension, input], ct,
+            review: review, resume: resume) as JsonObject;
+        var id = normalized?["id"]?.GetValue<string>()?.Trim();
+        if (string.IsNullOrEmpty(id)) throw new SourceError("PARSE", "订阅目标无效");
+        var label = normalized?["label"]?.GetValue<string>()?.Trim();
+        return (id, string.IsNullOrEmpty(label) ? id : label);
+    }
+
+    public string SubscriptionContext(string key)
+    {
+        var source = RequireSource(key);
+        if (!source.Enabled) return "";
+        var cookieNames = source.Manifest.RawManifest["account"]?["requiredCookies"] as JsonArray;
+        var required = cookieNames?.Select(name => name?.ToString()).ToHashSet(StringComparer.Ordinal);
+        var cookies = _cookies.GetCookies(key, new Uri(source.Manifest.Homepage))
+            .Where(kv => required?.Contains(kv.Key) == true).OrderBy(kv => kv.Key, StringComparer.Ordinal);
+        _sourceSettings.TryGetValue(key, out var settings);
+        _sourceStore.TryGetValue(key, out var data);
+        var account = (data ?? new JsonObject()).Where(kv => new[] {"account", "user", "credential", "session"}
+            .Any(prefix => kv.Key.Contains(prefix, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new {key=kv.Key, identity=AccountIdentity(kv.Value)});
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new {source.ScriptSha256, settings = settings ?? new JsonObject(), cookies, account});
+        return Convert.ToHexStringLower(SHA256.HashData(bytes));
+    }
+
+    private static JsonNode? AccountIdentity(JsonNode? value)
+    {
+        if (value is JsonArray items) return new JsonArray(items.Select(AccountIdentity).ToArray());
+        if (value is not JsonObject fields) return value?.DeepClone();
+        var identity = new JsonObject();
+        foreach (var (key, item) in fields.OrderBy(field => field.Key, StringComparer.Ordinal))
+        {
+            if (key.Replace("_","").ToLowerInvariant() is "token" or "accesstoken" or "refreshtoken" or
+                "expires" or "expiresat" or "expiry" or "retryat" or "failures" or "ratelimited" or "name" or "updatedat")
+                continue;
+            identity[key] = AccountIdentity(item);
+        }
+        return identity;
+    }
+
+    public async Task<string> SubscriptionPageAsync(string key, string dimension, string target, string? cursor,
+        CancellationToken ct, ReviewSitePage? review = null, SiteVerification? resume = null)
+    {
+        try
+        {
+            var result = await InvokeRawAsync(RequireSource(key), "updateSubscriptions.check",
+                [new { dimension, target }, new { cursor }], ct, review: review, resume: resume);
+            return JsonSerializer.Serialize(new {ok = true, value = result});
+        }
+        catch (SourceError error) { return JsonSerializer.Serialize(new {ok = false, error = new { code = error.Code }}); }
+    }
+
+    private async Task<JsonNode?> InvokeRawAsync(InstalledSourceRecord rec, string method, object?[] args, CancellationToken ct, Action<SourceManifest>? loaded = null, ReviewSitePage? review = null, string? expectedScript = null,
+        SiteVerification? resume = null, bool manualVerification = false, Action<JsonArray>? firstBatch = null)
     {
         if (HostWindowHandle == 0)
             throw new SourceError("CONFIG", "浏览器宿主窗口尚未就绪");
 
-        var code = await File.ReadAllTextAsync(rec.ScriptPath, Encoding.UTF8, ct);
+        if (resume != null)
+        {
+            if (!resume.CanOpen(rec.Key, rec.ScriptSha256, rec.Enabled, AppSettings.Instance.AdultConfirmed))
+                throw new SourceError("CANCELLED", "已取消");
+            expectedScript = resume.ScriptIdentity;
+        }
+        var script = rec.ScriptSha256;
+        string code;
+        if (expectedScript is null)
+        {
+            if (_scriptCache.TryGetValue(rec.ScriptPath, out var cached) && cached.Hash == script)
+                code = cached.Code;
+            else
+            {
+                code = await File.ReadAllTextAsync(rec.ScriptPath, Encoding.UTF8, ct).ConfigureAwait(false);
+                _scriptCache[rec.ScriptPath] = (script, code);
+            }
+        }
+        else
+        {
+            var bytes = await File.ReadAllBytesAsync(rec.ScriptPath, ct).ConfigureAwait(false);
+            if (!rec.Enabled || rec.ScriptSha256 != expectedScript || Convert.ToHexStringLower(SHA256.HashData(bytes)) != expectedScript)
+                throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
+            code = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
+            _scriptCache[rec.ScriptPath] = (expectedScript, code);
+        }
+        var pluginOptions = PluginSettings(rec.Key);
+        pluginOptions.Remove("siteRequestHeaders");
+        pluginOptions.Remove("siteUserAgent");
         var state = new JsonObject
         {
-            ["config"] = _sourceSettings.TryGetValue(rec.Key, out var cfg) ? cfg.DeepClone() : new JsonObject(),
-            ["store"] = _sourceStore.TryGetValue(rec.Key, out var st) ? st.DeepClone() : new JsonObject(),
+            ["settings"] = pluginOptions,
+            ["data"] = _sourceStore.TryGetValue(rec.Key, out var st) ? st.DeepClone() : new JsonObject(),
         };
+
+        void OnLoaded(SourceManifest manifest)
+        {
+            if (manifest.Key == rec.Key && rec.ScriptSha256 == script && GetSource(rec.Key) == rec)
+                rec.RuntimeImages = new InstalledSourceRecord.ImageSource(script, manifest);
+            loaded?.Invoke(manifest);
+        }
 
         try
         {
-            return await _js.InvokeAsync(rec.Key, code, state, method, args, HostWindowHandle, ct);
+            return await _js.InvokeAsync(rec.Key, code, state, method, args, HostWindowHandle, ct, OnLoaded, expectedScript is not null,
+                resume, manualVerification || review != null, firstBatch).ConfigureAwait(false);
+        }
+        catch (SourceError error) when (!manualVerification && review != null && resume == null &&
+            error.Verification is { } verification)
+        {
+            // 先释放插件调用，再在窗口线程等待用户。恢复前重新读取脚本并核对分区和原请求。
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, verification.Session);
+            if (GetSource(rec.Key) != rec || !verification.CanOpen(rec.Key, rec.ScriptSha256, rec.Enabled, AppSettings.Instance.AdultConfirmed) ||
+                !await _js.ReviewAsync(review, verification, lifetime.Token) || !verification.CanResume || GetSource(rec.Key) != rec)
+                throw new SourceError("CANCELLED", "已取消");
+            lifetime.Token.ThrowIfCancellationRequested();
+            return await InvokeRawAsync(rec, method, args, lifetime.Token, loaded, resume: verification, manualVerification: true);
         }
         catch (Exception ex)
         {
@@ -629,7 +1387,7 @@ public sealed class SourceManager
 
         var caps = new JsonObject
         {
-            ["feed"] = HasMethod("feed"),
+            ["feed"] = HasMethod("feed") || defaultFeed.Length > 0,
             ["search"] = HasMethod("search"),
             ["detail"] = HasMethod("detail"),
             ["chapter"] = HasMethod("chapter"),
@@ -637,10 +1395,17 @@ public sealed class SourceManager
             ["webVideo"] = HasMethod("webVideo"),
             ["textChapter"] = HasMethod("textChapter"),
             ["reverseSearch"] = HasMethod("reverseSearch"),
+            ["metadataSearch"] = HasMethod("metadataSearch"),
+            ["metadataDetail"] = HasMethod("metadataDetail"),
             ["rankings"] = HasMethod("ranking") || script.Contains("rankings:", StringComparison.Ordinal),
             ["onlineGame"] = HasMethod("onlineGame"),
             ["gameResources"] = HasMethod("gameResources"),
+            ["resolveGameResource"] = HasMethod("resolveGameResource"),
             ["comments"] = HasMethod("comments"),
+            ["interaction"] = HasMethod("interaction"),
+            ["favorites"] = HasMethod("favorites"),
+            ["favoriteFolders"] = HasMethod("favoriteFolders"),
+            ["danmaku"] = HasMethod("danmaku"),
             ["subscription"] = script.Contains("subscription:", StringComparison.Ordinal),
         };
 
@@ -650,6 +1415,7 @@ public sealed class SourceManager
             ["name"] = name,
             ["version"] = version,
             ["minAppVersion"] = minApp,
+            ["maxAppVersion"] = indexEntry.TryGetProperty("maxAppVersion", out var maxEl) ? maxEl.GetString() : null,
             ["description"] = desc,
             ["type"] = type,
             ["category"] = category,
@@ -679,25 +1445,38 @@ public sealed class SourceManager
             var fname = Path.GetFileName(file);
             if (fname.StartsWith("source_install_", StringComparison.Ordinal)) continue;
             var key = Path.GetFileNameWithoutExtension(fname);
-            try
-            {
-                var root = JsonNode.Parse(await File.ReadAllTextAsync(file, ct).ConfigureAwait(false)) as JsonObject;
-                if (root?["settings"] is JsonObject st) _sourceSettings[key] = st;
-                if (root?["store"] is JsonObject sr) _sourceStore[key] = sr;
-            }
-            catch { /* ignore damaged local state */ }
+            var bytes = await File.ReadAllBytesAsync(file, ct).ConfigureAwait(false);
+            var root = JsonNode.Parse(Park.Native.Bindings.ParkFfiMethods.UnprotectSiteData(file, bytes)) as JsonObject;
+            if (root?["settings"] is JsonObject st) _sourceSettings[key] = st;
+            if (root?["store"] is JsonObject sr) _sourceStore[key] = sr;
         }
     }
 
-    private Task SaveSourceStateFileAsync(string key, CancellationToken ct = default)
+    private static void ApplySourceFields(JsonObject target, JsonObject changes)
     {
-        var payload = new JsonObject
+        foreach (var (name, value) in changes)
         {
-            ["settings"] = _sourceSettings.TryGetValue(key, out var st) ? st.DeepClone() : new JsonObject(),
-            ["store"] = _sourceStore.TryGetValue(key, out var sr) ? sr.DeepClone() : new JsonObject(),
-        };
+            if (name == "__categoryOverride" && value is null) target.Remove(name);
+            else target[name] = value?.DeepClone();
+        }
+    }
+
+    private Task SaveSourceFieldsAsync(string key, JsonObject? changes, JsonObject? store, bool updateCache = false)
+    {
         var path = Path.Combine(AppPaths.SourceStateDir, $"{key}.json");
-        return AppPaths.WriteTextAtomicAsync(path, payload.ToJsonString(), ct);
+        return stateWrites.RunAsync(async () => {
+            var saved = File.Exists(path)
+                ? JsonNode.Parse(Park.Native.Bindings.ParkFfiMethods.UnprotectSiteData(path, await File.ReadAllBytesAsync(path)))!.AsObject()
+                : new JsonObject();
+            saved["settings"] ??= new JsonObject();
+            saved["store"] ??= new JsonObject();
+            if (changes != null)
+                ApplySourceFields(saved["settings"]!.AsObject(), changes);
+            if (store != null) saved["store"] = store.DeepClone();
+            var encrypted = Park.Native.Bindings.ParkFfiMethods.ProtectSiteData(path, Encoding.UTF8.GetBytes(saved.ToJsonString()));
+            await AppPaths.WriteFileAtomicAsync(path, encrypted);
+            if (updateCache && changes != null) UpdateSettingsCache(key, changes);
+        });
     }
 
     private static Task RecoverPendingInstallLogsAsync(CancellationToken ct)

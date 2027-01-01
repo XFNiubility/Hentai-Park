@@ -228,6 +228,9 @@
           "metadataDetail",
           "metadataMagnets",
           "comments",
+          "favoriteFolders",
+          "favorites",
+          "danmaku",
           "interaction",
           "related",
           "resolveLink",
@@ -239,6 +242,7 @@
           "voiceResource",
           "liveChat",
           "tavernAsset",
+          "searchAuthors",
           "searchLink",
           "random",
           "resolveContentLink",
@@ -647,28 +651,86 @@
       "additionalProperties": false
     },
     "imageDecrypt": {
-      "type": "object",
-      "required": [
-        "type",
-        "key",
-        "iv"
-      ],
-      "properties": {
-        "type": {
-          "const": "aes-cbc"
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "key",
+            "iv"
+          ],
+          "properties": {
+            "type": {
+              "const": "aes-cbc"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 32
+            },
+            "iv": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 16
+            }
+          },
+          "additionalProperties": false
         },
-        "key": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 32
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {"const": "aes-cbc-file"},
+            "padding": {"enum": ["pkcs7", "none"]}
+          },
+          "additionalProperties": false
         },
-        "iv": {
-          "type": "string",
-          "minLength": 16,
-          "maxLength": 16
+        {
+          "type": "object",
+          "required": ["type", "key"],
+          "properties": {
+            "type": {"const": "aes-ecb"},
+            "key": {"type": "string", "minLength": 1, "maxLength": 32},
+            "padding": {"enum": ["pkcs7", "none"]}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "key"
+          ],
+          "properties": {
+            "type": {
+              "const": "xor"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20971520
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "base-envelope"
+            }
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "account": {
       "type": "object",
@@ -877,6 +939,15 @@
         "label": {
           "type": "string",
           "maxLength": 256
+        },
+        "directory": {
+          "type": "object",
+          "required": ["option", "mode"],
+          "properties": {
+            "option": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "mode": { "enum": ["page", "shortcut"] }
+          },
+          "additionalProperties": false
         },
         "options": {
           "type": "array",

@@ -1,5 +1,8 @@
+// 封装实例请求、会话与错误文案。受控浏览器的操作保持局部更新，避免重置当前结果。
+import { uuid } from './uuid.js';
 import { t } from './i18n.js';
-import type { DownloadIdentity } from './native.js';
+import { sharedStateStore, type DownloadIdentity } from './native.js';
+import { workIdentityKey } from '@hentai-park/domain-model';
 import type {
   CapabilitySnapshot,
   DownloadTaskStatus,
@@ -59,23 +62,39 @@ export class ApiError extends Error {
   }
 }
 
+export function expiredCursor(error: unknown) {
+  return error instanceof ApiError && error.status === 400 && error.code === 'BAD_REQUEST' &&
+    (error.details as {reason?: string} | undefined)?.reason === 'CURSOR_EXPIRED';
+}
+
 export type Session = {
   sessionId: string;
   mode: 'local' | 'server';
   authenticated: boolean;
   locked?: boolean;
   hasPin?: boolean;
+  hasInstanceCredential?: boolean;
+  hasAccount?: boolean;
+  username?: string;
   csrfToken?: string;
   requestId?: string;
 };
 
+export type SearchSuggestion = { keyword: string; label: string; subtitle?: string };
+export type SuggestionSelection = { sources?: string; category?: string; aggregate?: 'true' };
+
 export type Source = {
+  bundledUpdate?: boolean;
+  homeScope?: string;
   source: string;
   enabled: boolean;
   installed?: boolean;
   official?: boolean;
   custom?: boolean;
+  installedSha256?: string;
   availableVersion?: string;
+  version?: string;
+  rollbackVersion?: string;
   manifest?: Record<string, unknown>;
   updatedAt?: string;
   defaultOrder?: number;
@@ -86,11 +105,17 @@ export type Source = {
 export type VoiceNodeType = 'directory' | 'audio' | 'video' | 'subtitle' | 'image' | 'script' | 'other';
 export type MediaTokenRequest = { source: string; resourceKey: string; authorizationId: string; directUrl?: string };
 
+export type ComicReaderMode = 'vertical' | 'leftToRight' | 'rightToLeft';
+export type WorkReaderMode = { mode: ComicReaderMode | null; version: number };
 export type ApiWork = {
   source: string;
   workId: string;
+  characterCount?: number;
+  interactionAvailable?: boolean;
+  relatedAvailable?: boolean;
   blocked?: boolean;
   previewOnly?: boolean;
+  previewBlocked?: boolean;
   title: string;
   presentation?: 'post' | 'work';
   sourceUrl: string;
@@ -100,6 +125,8 @@ export type ApiWork = {
   contentUpdatedAt?: string | null;
   category: string;
   tags?: WorkTag[];
+  tagSearchMaxTerms?: number;
+  tagSearchMaxLength?: number;
   cover?: string | null;
   coverAuthorization?: MediaTokenRequest;
   summary?: string | null;
@@ -122,7 +149,9 @@ export type ApiWork = {
   workCode?: string;
   actors?: string[];
   authors?: Array<string | { name?: string; label?: string }>;
+  authorSearch?: { keyword: string; filters?: WorkTag['filters'] } | { url: string } | null;
   capabilities: CapabilitySnapshot & CapabilitySet;
+  commentsAvailable?: boolean;
   voiceRoot?: { id: string; name: string; type: VoiceNodeType };
   voiceSubtitles?: Record<string, string[]>;
   requestId?: string;
@@ -134,6 +163,9 @@ export type ApiChapter = {
   chapterId: string;
   title: string;
   nodeType?: VoiceNodeType;
+  subtitleIds?: string[];
+  subtitleLanguage?: string;
+  voiceLanguageStatus?: string;
   readState: ReadState;
   pageProgress: number | null;
   videoPosition: number | null;
@@ -205,7 +237,34 @@ export type MediaChoiceItem = {
   mediaAuthorization: MediaTokenRequest;
   mirrorAuthorizations?: MediaTokenRequest[];
 };
+export type LocalPage = { index: number; url: string; transform?: ImageTransform };
+export type OfflineContent = {
+  title?: string;
+  workTitle?: string;
+  duration?: number;
+  source: string;
+  workId: string;
+  chapterId: string;
+  mediaKind: MediaKind;
+  textOffset?: number;
+  pageProgress?: number;
+  videoPosition?: number;
+  version?: number;
+  totalCount?: number;
+  incomplete?: boolean;
+  previewOnly?: boolean;
+  blocks?: Array<{ type: 'text'; text: string } | { type: 'image'; url: string } | { type: 'video'; url: string }>;
+  pages: LocalPage[];
+  mediaUrl?: string;
+  volumes?: Array<{ volume: number; url: string }>;
+  paragraphs?: string[];
+  files: Array<{ id: number; url: string; kind: string; name?: string; label?: string; format?: string }>;
+};
+
 export type ReaderPayload = ApiChapter & {
+  offlineCandidate?: boolean;
+  offlineContent?: OfflineContent;
+  offlineFallback?: boolean;
   workTitle: string;
   category: string;
   format?: string;
@@ -213,6 +272,9 @@ export type ReaderPayload = ApiChapter & {
   offlineTaskId?: string;
   partialOfflineTaskId?: string;
   liveChatAvailable?: boolean;
+  commentsAvailable?: boolean;
+  workSummary?: string | null;
+  danmakuAvailable?: boolean;
   webPlayer?: WebPlayer;
   blocks?: ArticleBlock[];
   tagLinks?: Array<{ name: string; url: string }>;
@@ -233,7 +295,12 @@ export type ReaderPayload = ApiChapter & {
   subtitles?: Array<{ mediaAuthorization: MediaTokenRequest; label: string; language?: string }>;
 };
 export type DownloadTask = {
-  recording?: { durationSeconds: number; stopRequested: boolean };
+  damaged?: boolean;
+  coverBlurred?: boolean;
+  coverAuthorization?: MediaTokenRequest;
+  lastReadAt?: string | null;
+  chapterSort?: number | null;
+  recording?: { durationSeconds: number; maxBytes?: number; stopRequested: boolean; recordedSeconds?: number };
   mediaKind?: string;
   taskId: string;
   source: string;
@@ -293,18 +360,21 @@ export type LibraryUpdateItem = {
   mediaKind: MediaKind;
   category: string;
   updatedAt: string;
+  coverBlurred?: boolean;
   coverAuthorization?: MediaTokenRequest;
 };
 export type DomainEvent = Omit<Partial<ModelDomainEvent<Record<string, unknown>>>, 'eventType'> & {
   eventType: EventType | 'sync.required' | 'download.telemetry';
 };
 export type HistoryEntry = {
+  interactionAvailable?: boolean;
   nodeType?: VoiceNodeType | null;
   source: string;
   workId: string;
   workTitle?: string | null;
   mediaKind?: MediaKind | null;
   category?: string | null;
+  coverBlurred?: boolean;
   coverAuthorization?: MediaTokenRequest;
   chapterId?: string | null;
   chapterTitle?: string | null;
@@ -315,15 +385,44 @@ export type HistoryEntry = {
   readState?: ReadState | null;
   updatedAt?: string;
 };
+export function historyScopeKey(entry: Pick<HistoryEntry, 'source' | 'workId' | 'chapterId'>): string {
+  return JSON.stringify([entry.source, entry.workId, entry.chapterId ?? null]);
+}
+
+// Count and newest time alone cannot distinguish two different histories after
+// an import. Preserve the exact identity and last write of each confirmed row.
+async function historySnapshot(rows: HistoryEntry[]) {
+  const snapshot = JSON.stringify(rows
+    .map(row => [historyScopeKey(row), row.updatedAt] as const)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  if (!globalThis.crypto?.subtle) return { expectedEntries: snapshot };
+  const bytes = new TextEncoder().encode(snapshot);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return { expectedDigest: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') };
+}
+
+/** 作者候选与作品使用不同身份，只有读取主页时才返回栏目和当前栏目链接。 */
+export type SourceAuthor = {id: string; name: string; url: string; coverAuthorization?: MediaTokenRequest};
+export type AuthorPage = {
+  items: SourceAuthor[];
+  total?: number;
+  hasNext: boolean;
+  tabs?: Array<{label: string; url: string}>;
+  selected?: string;
+};
+
 export type RankingItem = {
   source: string;
   rank: number;
   title: string;
-  kind: 'work' | 'actress' | 'seller';
+  kind: 'work' | 'actress' | 'genre' | 'seller';
   workId?: string;
   url?: string;
   keyword?: string;
   subtitle?: string;
+  workCount?: number;
+  coverBlurred?: boolean;
+  blocked?: boolean;
   metricText?: string;
   coverAuthorization?: MediaTokenRequest;
 };
@@ -353,15 +452,22 @@ export type DiagnosticLogEntry = {
   count?: number;
 };
 
-function uuid() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-  return String(Date.now()) + '-' + Math.random().toString(36).slice(2);
-}
 function requestKey() {
   return uuid();
 }
 let csrfToken = '';
 let currentSessionId = '';
+const logoutKey = 'hp:session-logout';
+const sessionChannel = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(logoutKey) : undefined;
+function clearSession() {
+  csrfToken = '';
+  currentSessionId = '';
+  window.dispatchEvent(new Event('hp:unauthorized'));
+}
+if (sessionChannel) sessionChannel.onmessage = event => {if (event.data === 'logout') clearSession();};
+else if (typeof window !== 'undefined') window.addEventListener('storage',event => {
+  if (event.key === logoutKey) clearSession();
+});
 let documentActive = true;
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
@@ -385,17 +491,33 @@ export function getCsrfToken(): string {
   return csrfToken;
 }
 
-export function requestErrorMessage(code?: string) {
+export function requestErrorMessage(code?: string, reason?: unknown) {
+  if (code === 'NETWORK' && reason === 'TLS_CERTIFICATE') return t('站点的 TLS 证书未通过验证，连接已停止。');
+  if (code === 'BLOCKED' && reason === 'FIREWALL_BLOCKED') return t('站点防火墙拒绝了当前网络的访问。');
   switch (code) {
     case 'NETWORK':
-    case 'HTTP':
       return t('连接失败，请稍后重试。');
+    case 'HTTP':
+      return t('服务器返回了错误响应。');
+    case 'PARSE':
+      return t('无法解析服务器响应。');
+    case 'INTERNAL_ERROR':
+      return t('服务器内部错误。');
     case 'TIMEOUT':
       return t('请求超时，请重试。');
     case 'CANCELLED':
       return t('请求已取消。');
     case 'APP_LOCKED':
       return t('实例已锁定，请输入应用锁 PIN 解锁。');
+    case 'INVALID_PASSWORD':
+      return t('当前密码或实例凭据不正确。');
+    case 'INVALID_DOH':
+      return t('请输入有效的公网 HTTPS DoH 地址。');
+    case 'INVALID_PROXY':
+      return t('请检查代理地址和内网代理权限。');
+    case 'INVALID_AI_ORIGIN':
+    case 'LOCAL_AI_DISABLED':
+      return t('请在网络设置中检查可信内网模型地址和回环权限。');
     case 'INVALID_PIN':
       return t('PIN 不正确，请重试。');
     case 'AUTH':
@@ -403,9 +525,17 @@ export function requestErrorMessage(code?: string) {
     case 'UNAUTHORIZED':
       return t('请登录后重试。');
     case 'VERIFICATION_REQUIRED':
+      return t('站点验证暂未完成');
     case 'CLOUDFLARE':
       return t('请完成站点验证后重试。');
+    case 'VERIFICATION_EXPIRED':
+      return t('验证请求已过期，请重新加载内容。');
     case 'BLOCKED':
+      return t('请求被拦截，请检查实例的网络设置和站点访问限制。');
+    case 'ORIGIN_FORBIDDEN':
+      return t('访问地址与实例配置不符，请检查访问地址和反向代理设置。');
+    case 'CSRF_INVALID':
+      return t('会话验证失败，请刷新页面后重试。');
     case 'FORBIDDEN':
     case 'PERMISSION_DENIED':
       return t('当前没有访问此内容的权限。');
@@ -425,6 +555,8 @@ export function requestErrorMessage(code?: string) {
       return t('图片或媒体来源地址未通过安全校验，请检查站点或网络设置。');
     case 'VALIDATION':
     case 'VALIDATION_ERROR':
+    case 'BACKUP_DECRYPT_FAILED':
+      return t('无法解密备份，请检查密码、实例密钥或文件是否完整。');
     case 'BAD_REQUEST':
       return t('提交的内容无效，请检查后重试。');
     case 'CONFIRM_REQUIRED':
@@ -432,6 +564,50 @@ export function requestErrorMessage(code?: string) {
     default:
       return t('请求失败，请稍后重试。');
   }
+}
+
+const pendingReads = new Set<string>();
+let checkingProgress = false;
+let progressTimer: number | undefined;
+let reportedRead: string | undefined;
+
+async function checkProgress() {
+  if (checkingProgress || progressTimer !== undefined || !pendingReads.size) return;
+  checkingProgress = true;
+  try {
+    const result = await fetch(API_BASE + '/api/v1/browser-progress', {
+      credentials: 'include', headers: { 'x-park-reads': [...pendingReads].slice(-128).join(',') },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!result.ok) return;
+    const {id, stage} = await result.json();
+    if (id && !pendingReads.has(id)) return;
+    reportedRead = id;
+    window.dispatchEvent(new CustomEvent('hp:browser-progress', {detail: stage}));
+  } catch { /* Feedback must never interrupt a read. */ }
+  finally {
+    checkingProgress = false;
+    if (pendingReads.size) progressTimer = window.setTimeout(() => {
+      progressTimer = undefined;
+      void checkProgress();
+    }, 900);
+  }
+}
+
+function watchRead(path: string, id: string) {
+  if (typeof window === 'undefined' || !/^\/api\/v1\/(works|search|rankings|albums|sources)([/?]|$)/.test(path)) return;
+  const delay = window.setTimeout(() => {
+    pendingReads.add(id);
+    if (pendingReads.size === 1) void checkProgress();
+  }, 2500);
+  return () => {
+    window.clearTimeout(delay);
+    pendingReads.delete(id);
+    if (reportedRead === id) {
+      reportedRead = undefined;
+      window.dispatchEvent(new CustomEvent('hp:browser-progress'));
+    }
+  };
 }
 
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -444,7 +620,15 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   }
   const csrf = getCsrfToken();
   if (init.method && init.method !== 'GET' && csrf) headers.set('x-csrf-token', csrf);
-  const response = await fetch(API_BASE + path, { ...init, headers, credentials: 'include' });
+  const search = path === '/api/v1/search';
+  const stopProgress = watchRead(path, headers.get('x-request-id')!);
+  const response = await fetch(API_BASE + path, { ...init, headers, credentials: 'include' }).finally(stopProgress).catch((error: unknown) => {
+    // 只在 fetch 本身失败时判断为传输故障，避免把渲染或解析异常误归为网络问题。
+    if (!search || init.signal?.aborted || !(error instanceof TypeError)) throw error;
+    throw new ApiError(requestErrorMessage('NETWORK'), 0, { code: 'NETWORK' });
+  });
+  // 备份文件保持二进制，非成功响应继续使用统一的错误与会话处理。
+  if (response.ok && path === '/api/v1/backup/export-file') return (await response.blob()) as T;
   const body = (await response.json().catch((error: unknown) => {
     if (error instanceof Error && error.name === 'AbortError') throw error;
     return null;
@@ -455,14 +639,27 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     if (response.status === 423 || shape?.code === 'APP_LOCKED') {
       if (typeof window !== 'undefined') window.dispatchEvent(new Event('hp:app-locked'));
     } else if (response.status === 401 && shape?.causeCategory !== 'source' && typeof window !== 'undefined') {
-      if (!path.endsWith('/session/login') && !path.endsWith('/session/unlock')) {
+      if (path.endsWith('/session/app-lock-pin')) {
+        window.dispatchEvent(new Event('hp:retry-read'));
+      } else if (!path.endsWith('/session/login') && !path.endsWith('/session/unlock')) {
         window.dispatchEvent(new Event('hp:unauthorized'));
       }
     }
-    throw new ApiError(requestErrorMessage(shape?.code), response.status, {
+    // 反向代理可能只返回 HTML。保留 HTTP 状态，站点自己提供的错误码优先。
+    const code = shape?.code ?? (search ? ([408, 504].includes(response.status) ? 'TIMEOUT' : 'HTTP') : undefined);
+    const info = shape?.details as {reason?: unknown; verificationRetry?: boolean} | undefined;
+    const message = info?.verificationRetry
+      ? t('验证后重新读取时，原站再次要求验证。')
+      : requestErrorMessage(code, info?.reason);
+    throw new ApiError(message, response.status, {
       ...shape,
+      code,
+      ...(search && !shape?.code ? { details: { status: response.status } } : {}),
       requestId: shape?.requestId ?? responseRequestId,
     });
+  }
+  if (search && (!body || typeof body !== 'object' || !('items' in body) || !Array.isArray(body.items))) {
+    throw new ApiError(requestErrorMessage('PARSE'), response.status, { code: 'PARSE' });
   }
   if (body && typeof body === 'object' && 'csrfToken' in body) csrfToken = String(body.csrfToken ?? '');
   if (body && typeof body === 'object' && 'sessionId' in body && 'authenticated' in body && body.authenticated === true) {
@@ -470,14 +667,22 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     if (currentSessionId && currentSessionId !== next) window.dispatchEvent(new Event('hp:session-rotated'));
     currentSessionId = next;
   }
-  if (path.endsWith('/session/logout')) {
-    csrfToken = '';
-    currentSessionId = '';
-    window.dispatchEvent(new Event('hp:unauthorized'));
+  if (path.endsWith('/session/logout') || path.endsWith('/session/account')) {
+    if (sessionChannel) sessionChannel.postMessage('logout');
+    else {
+      try {localStorage.setItem(logoutKey,uuid());} catch { /* 已禁用跨标签存储。 */ }
+    }
+    clearSession();
   }
+  // 验证弹窗的启动、操作、关闭和完成均由发起页局部处理。网页登录成功仍需通知账号界面。
+  const verificationAction = path.endsWith('/verify-browser') ||
+    (path.startsWith('/api/v1/source-logins/') && (!path.endsWith('/complete') ||
+      (body && typeof body === 'object' && 'verification' in body && body.verification === 'completed')));
   if (
     response.ok &&
+    !verificationAction &&
     !path.startsWith('/api/v1/web-player/') &&
+    !/^\/api\/v1\/game-sessions\/[^/]+\/(?:input|close)$/.test(path) &&
     init.method &&
     init.method !== 'GET' &&
     ![
@@ -495,9 +700,14 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     typeof window !== 'undefined'
   ) {
     let keys: string[] | undefined;
+    let settingsRevision: { from: number; to: number } | undefined;
     if (path === '/api/v1/settings' && typeof init.body === 'string') {
       try {
-        const parsed = JSON.parse(init.body) as { settings?: unknown };
+        const parsed = JSON.parse(init.body) as { settings?: unknown; version?: number };
+        if (typeof parsed.version === 'number' && body && typeof body === 'object' &&
+            'version' in body && typeof body.version === 'number') {
+          settingsRevision = { from: parsed.version, to: body.version };
+        }
         if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
           keys = Object.keys(parsed.settings);
         }
@@ -505,7 +715,33 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
         /* Accepted by server. */
       }
     }
-    window.dispatchEvent(new CustomEvent('hp:committed', { detail: { path, keys } }));
+    let event: DomainEvent | undefined;
+    if ((init.method === 'PATCH' && path.startsWith('/api/v1/history/')) ||
+        (init.method === 'POST' && path === '/api/v1/history')) {
+      const result = body as Record<string, unknown>;
+      if (result.saved === false) return body as T;
+      event = {
+        eventType: 'chapter.progressed',
+        eventId: String(result.requestId ?? responseRequestId),
+        aggregateVersion: typeof result.version === 'number' ? result.version : undefined,
+        createdAt: String(result.updatedAt),
+        payload: result,
+      };
+    }
+    if (/^\/api\/v1\/(?:downloads|recordings)(?:\/|$)/.test(path)) {
+      event = { eventType: 'download.statusChanged' };
+    } else if (path === '/api/v1/history' && init.method === 'DELETE') {
+      event = { eventType: 'collection.changed', payload: { operation: path } };
+    } else if (path === '/api/v1/library' && init.method === 'POST') {
+      event = { eventType: 'collection.changed' };
+    } else if (/^\/api\/v1\/subscriptions(?:\/|$)/.test(path)) {
+      event = { eventType: 'subscription.updated' };
+    }
+    if (event?.eventType === 'collection.changed' && body && typeof body === 'object' &&
+        'eventId' in body && typeof body.eventId === 'string') {
+      event = { ...event, eventId: body.eventId };
+    }
+    window.dispatchEvent(new CustomEvent('hp:committed', { detail: { path, keys, event, settingsRevision } }));
   }
   return body as T;
 }
@@ -551,14 +787,45 @@ function bytesToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+async function loadReader(
+  source: string, workId: string, chapterId: string, signal: AbortSignal | undefined, showBlocked: boolean, preferOffline: boolean,
+): Promise<ReaderPayload> {
+  const path = '/api/v1/reader/' + [source, workId, chapterId].map(enc).join('/');
+  const load = (prefer: boolean) => request<ReaderPayload>(
+    path + query({ showBlocked: showBlocked ? 'true' : undefined, preferOffline: prefer ? 'true' : undefined }), { signal },
+  );
+  const candidate = await load(preferOffline);
+  if (!candidate.offlineCandidate || !candidate.offlineTaskId) return candidate;
+  try {
+    const local = await request<OfflineContent>('/api/v1/offline/' + enc(candidate.offlineTaskId), { signal });
+    signal?.throwIfAborted();
+    if (local.incomplete || local.previewOnly) return load(false);
+    const valid = local.mediaKind === 'novel' ? local.paragraphs?.length
+      : local.mediaKind === 'article' ? local.blocks?.length
+      : local.mediaKind === 'comic' ? local.pages?.length : local.mediaUrl;
+    if (valid && local.source === source && local.workId === workId && local.chapterId === chapterId) {
+      return {
+        ...candidate, offlineContent: local, mediaKind: candidate.mediaKind === 'voice' && local.mediaUrl ? 'voice' : local.mediaKind,
+        videoPosition: local.videoPosition ?? candidate.videoPosition, version: local.version ?? candidate.version, paragraphs: local.paragraphs,
+        pageProgress: local.pageProgress ?? candidate.pageProgress,
+        textLength: local.paragraphs?.join('\n\n').length, textOffset: local.textOffset ?? candidate.textOffset,
+      };
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof ApiError && [401, 403, 423].includes(error.status)) throw error;
+  }
+  return { ...await load(false), offlineFallback: true };
+}
+
 export const api = {
   activity: () => request('/api/v1/session/activity', { method: 'POST' }),
   session: {
     get: () => request<Session>('/api/v1/session'),
-    login: (token = '') =>
+    login: (token = '', username?: string) =>
       request<Session>('/api/v1/session/login', {
         method: 'POST',
-        body: JSON.stringify({ token, requestKey: requestKey() }),
+        body: JSON.stringify({ token, username, requestKey: requestKey() }),
       }),
     logout: () =>
       request<Session>('/api/v1/session/logout', {
@@ -575,27 +842,27 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ requestKey: requestKey() }),
       }),
-    setAppLockPin: (pin: string, clear = false) =>
-      request<{ configured: boolean; hasPin: boolean }>('/api/v1/session/app-lock-pin', {
+    setAppLockPin: (pin: string | null, currentPin?: string) =>
+      request<{ configured: boolean }>('/api/v1/session/app-lock-pin', {
         method: 'POST',
-        body: JSON.stringify(clear ? { clear: true, requestKey: requestKey() } : { pin, requestKey: requestKey() }),
+        body: JSON.stringify({ pin, currentPin, requestKey: requestKey() }),
       }),
   },
   discovery: (
     params: { limit?: number; cursor?: string; source?: string; category?: string; categories?: string; refresh?: boolean } = {},
     signal?: AbortSignal,
   ) =>
-    request<ApiEnvelope<ApiWork> & { shelves: DiscoveryShelf[] }>(
+    request<ApiEnvelope<ApiWork> & { shelves: DiscoveryShelf[]; sources: Array<{source: string; status: string}> }>(
       '/api/v1/discovery' + query({ ...params, refresh: params.refresh ? 'true' : undefined }),
       { signal },
     ),
   sources: (params: { limit?: number; cursor?: string } = {}) =>
     sharedGet<ApiEnvelope<Source>>('/api/v1/sources' + query(params)),
   source: (source: string, signal?: AbortSignal) => request<Source>('/api/v1/sources/' + enc(source), { signal }),
-  uninstallSource: (source: string) =>
-    request<{ removed: boolean }>('/api/v1/sources/' + enc(source), {
+  uninstallSource: (source: string, expectedSha256?: string) =>
+    request<{ status: 'uninstalled' | 'disabled' }>('/api/v1/sources/' + enc(source), {
       method: 'DELETE',
-      body: JSON.stringify({ requestKey: requestKey() }),
+      body: JSON.stringify({ requestKey: requestKey(), expectedSha256 }),
     }),
   sourceFilterOptions: (source: string, body: Record<string, unknown>, signal?: AbortSignal) =>
     request<{ items: Array<{ value: string | number | boolean; label: string; color?: string }> }>(
@@ -611,17 +878,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ...body, requestKey: requestKey() }),
     }),
-  suggestions: (keyword: string, source?: string, signal?: AbortSignal) =>
-    request<{ items: Array<{ keyword: string; label: string; subtitle?: string }> }>(
+  suggestions: (keyword: string, source?: string, signal?: AbortSignal, selection: SuggestionSelection = {}) =>
+    request<{ items: SearchSuggestion[]; sources?: string[] }>(
       source
-        ? '/api/v1/sources/' + enc(source) + '/suggestions' + query({ keyword })
-        : '/api/v1/suggestions' + query({ keyword }),
+        ? '/api/v1/sources/' + enc(source) + '/suggestions' + query({ keyword, aggregate: selection.aggregate })
+        : '/api/v1/suggestions' + query({ keyword, sources: selection.sources, category: selection.category }),
       { signal },
     ),
-  resolveSearch: (input: string, source?: string, signal?: AbortSignal) =>
+  searchAuthors: (source: string, input: {keyword: string; page: number} | {url: string}, signal: AbortSignal) =>
+    request<AuthorPage>('/api/v1/sources/' + enc(source) + '/authors', {
+      method: 'POST', body: JSON.stringify(input), signal,
+    }),
+  resolveSearch: (input: string, source?: string, signal?: AbortSignal, automatic?: SuggestionSelection) =>
     request<{ items: Array<{ source: string; type: string; workId?: string; href?: string; url?: string }> }>(
       '/api/v1/search/resolve',
-      { method: 'POST', body: JSON.stringify({ input, ...(source ? { source } : {}) }), signal },
+      { method: 'POST', body: JSON.stringify({ input, source: source || undefined, automatic }), signal },
     ),
   search: (
     body: {
@@ -674,12 +945,23 @@ export const api = {
       items: Array<{
         key: string;
         label: string;
-        default?: string | number;
+        type?: 'select' | 'multi';
+        default?: string | number | Array<string | number>;
         values: Array<{ value: string | number | boolean; label: string }>;
       }>;
     }>('/api/v1/sources/' + enc(source) + '/rankings/' + enc(board) + '/options', { signal }),
+  workCover: (source: string, workId: string, signal?: AbortSignal) =>
+    request<MediaTokenRequest>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '/cover', { signal }),
   work: (source: string, workId: string, signal?: AbortSignal) =>
     request<ApiWork>('/api/v1/works/' + enc(source) + '/' + enc(workId), { signal }),
+  shortVideoSummary: (source: string, workId: string, signal?: AbortSignal) =>
+    request<ApiWork>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '?shortSummary=true', { signal }),
+  readerMode: (source: string, workId: string, signal?: AbortSignal) =>
+    request<WorkReaderMode>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '/reader-mode', { signal }),
+  setReaderMode: (source: string, workId: string, mode: ComicReaderMode | null, version: number) =>
+    request<WorkReaderMode>('/api/v1/works/' + enc(source) + '/' + enc(workId) + '/reader-mode', {
+      method: 'PUT', body: JSON.stringify({ mode, version, requestKey: requestKey() }),
+    }),
   chapters: (
     source: string,
     workId: string,
@@ -697,26 +979,28 @@ export const api = {
       '/api/v1/articles/' + [source, workId, 'media', mediaId].map(enc).join('/') + (showBlocked ? '?showBlocked=true' : ''),
       { signal },
     ),
-  reader: (source: string, workId: string, chapterId: string, signal?: AbortSignal, showBlocked = false) =>
-    request<ReaderPayload>(
-      '/api/v1/reader/' +
-        enc(source) +
-        '/' +
-        enc(workId) +
-        '/' +
-        enc(chapterId) +
-        query({ showBlocked: showBlocked ? 'true' : undefined }),
-      { signal },
+  reader: (source: string, workId: string, chapterId: string, signal?: AbortSignal, showBlocked = false, preferOffline = true) =>
+    loadReader(source, workId, chapterId, signal, showBlocked, preferOffline),
+  library: (params: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
+    request<ApiEnvelope<LibraryEntry>>('/api/v1/library' + query(params), { signal }),
+  similarFavorite: (source: string, workId: string, signal?: AbortSignal) =>
+    request<{ match: Pick<ApiWork, 'source' | 'workId' | 'title' | 'category' | 'presentation'> | null }>(
+      '/api/v1/library/similar-favorite' + query({ source, workId }), { signal },
     ),
-  library: (params: { cursor?: string; limit?: number } = {}) =>
-    request<ApiEnvelope<LibraryEntry>>('/api/v1/library' + query(params)),
   libraryUpdates: (params: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
     request<ApiEnvelope<LibraryUpdateItem>>('/api/v1/library/updates' + query(params), { signal }),
-  setLibrary: (body: { source: string; workId: string; favorite?: boolean; categoryIds?: string[]; version?: number }) =>
-    request<LibraryEntry>('/api/v1/library', {
+  setLibrary: async (body: { source: string; workId: string; favorite?: boolean; categoryIds?: string[]; version?: number }) => {
+    const saved = await request<LibraryEntry>('/api/v1/library', {
       method: 'POST',
       body: JSON.stringify({ ...body, requestKey: requestKey() }),
-    }),
+    });
+    const key = workIdentityKey({ source: saved.source, id: saved.workId });
+    const current = sharedStateStore.getSnapshot().collections[key];
+    if (!current || current.version <= saved.version) {
+      sharedStateStore.setState(state => ({ ...state, collections: { ...state.collections, [key]: saved } }), false);
+    }
+    return saved;
+  },
   migrateLibrary: (body: {
     fromSource: string;
     fromWorkId: string;
@@ -734,9 +1018,16 @@ export const api = {
     request<{ databaseBytes: number; downloadBytes: number; backupBytes: number; backupCount: number }>(
       '/api/v1/maintenance/storage',
     ),
-  deleteReadDownloads: () =>
+  previewReadDownloads: () =>
+    request<{ chapters: number; bytes: number; revision: string }>('/api/v1/maintenance/delete-read-downloads'),
+  deleteReadDownloads: (revision: string) =>
     request<{ count: number }>('/api/v1/maintenance/delete-read-downloads', {
       method: 'POST',
+      body: JSON.stringify({ requestKey: requestKey(), revision }),
+    }),
+  clearSiteCookies: (source: string) =>
+    request<{ source: string; status: string }>('/api/v1/sources/' + enc(source) + '/cookies', {
+      method: 'DELETE',
       body: JSON.stringify({ requestKey: requestKey() }),
     }),
   history: (
@@ -750,6 +1041,7 @@ export const api = {
       category?: string;
       uniqueWorks?: boolean;
     } = {},
+    signal?: AbortSignal,
   ) =>
     request<ApiEnvelope<HistoryEntry>>(
       '/api/v1/history' +
@@ -758,7 +1050,29 @@ export const api = {
           resume: params.resume ? 'true' : undefined,
           uniqueWorks: params.uniqueWorks ? 'true' : undefined,
         }),
+      { signal },
     ),
+  deleteHistoryEntries: (rows: HistoryEntry[]) =>
+    request<{ deleted: boolean }>('/api/v1/history', {
+      method: 'DELETE',
+      body: JSON.stringify({
+        scopeKeys: rows.map(historyScopeKey),
+        expectedTimes: rows.map(entry => entry.updatedAt),
+        requestKey: requestKey(),
+      }),
+    }),
+  clearHistoryScope: async (rows: HistoryEntry[], source?: string, categories?: string) =>
+    request<{ deleted: boolean }>('/api/v1/history', {
+      method: 'DELETE',
+      body: JSON.stringify({
+        ...await historySnapshot(rows),
+        expectedCount: rows.length,
+        expectedLatest: rows.reduce((latest, row) => row.updatedAt && row.updatedAt > latest ? row.updatedAt : latest, ''),
+        ...(source === undefined && categories === undefined ? { all: true } :
+          { scope: { source, categories: categories === undefined ? undefined : categories.split(',').filter(Boolean) } }),
+        requestKey: requestKey(),
+      }),
+    }),
   saveHistory: (
     source: string,
     workId: string,
@@ -766,8 +1080,10 @@ export const api = {
     body: {
       page?: number;
       pageCount?: number;
+      comicFinished?: boolean;
       position?: number;
       duration?: number;
+      authorEpoch?:string;
       textOffset?: number;
       textLength?: number;
       version?: number;
@@ -777,9 +1093,13 @@ export const api = {
       '/api/v1/history/' + enc(source) + '/' + enc(workId) + '/' + enc(chapterId),
       { method: 'PATCH', body: JSON.stringify({ ...body, requestKey: requestKey() }), keepalive: true },
     ),
-  downloads: (params: { cursor?: string; limit?: number } = {}) =>
-    request<ApiEnvelope<DownloadTask>>('/api/v1/downloads' + query(params)),
-  createDownload: (input: DownloadIdentity) =>
+  downloads: (params: { cursor?: string; limit?: number } | Required<DownloadIdentity> = {}, signal?: AbortSignal) =>
+    request<ApiEnvelope<DownloadTask>>('/api/v1/downloads' + query(params), { signal }),
+  downloadLines: (input: Pick<DownloadIdentity, 'source' | 'workId' | 'chapterId'>, signal?: AbortSignal) =>
+    request<{items: {key: string; label: string; format?: string; quality?: number}[]}>(
+      '/api/v1/downloads/lines' + query(input), { signal },
+    ),
+  createDownload: (input: DownloadIdentity & {lineKey?: string}) =>
     request<DownloadTask>('/api/v1/downloads', {
       method: 'POST',
       body: JSON.stringify({ ...input, requestKey: requestKey() }),
@@ -788,6 +1108,11 @@ export const api = {
     request<DownloadTask>('/api/v1/downloads/' + enc(id) + '/' + action, {
       method: 'POST',
       body: JSON.stringify({ requestKey: requestKey() }),
+    }),
+  removeDamagedDownload: (id: string, version: number) =>
+    request<{taskId: string}>('/api/v1/downloads/' + enc(id) + '/damaged-record', {
+      method: 'DELETE',
+      body: JSON.stringify({version, requestKey: requestKey()}),
     }),
   deleteDownload: (id: string) =>
     request<Record<string, unknown>>('/api/v1/downloads/' + enc(id), {
@@ -800,11 +1125,12 @@ export const api = {
     API_BASE + '/api/v1/works/' + enc(source) + '/' + enc(workId) + '/export?format=' + enc(format),
   importCbzFile: async (file: File) => {
     const buffer = await file.arrayBuffer();
-    return request<{ taskId: string; workId: string }>('/api/v1/data-transfer/import-cbz', {
+    return request<{ taskId: string; workId: string; comicInfoUsed?: boolean }>('/api/v1/data-transfer/import-cbz', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',
-        'x-comic-title': encodeURIComponent(file.name.replace(/\.cbz$/i, '')),
+        'idempotency-key': requestKey(),
+        'x-comic-filename': encodeURIComponent(file.name.replace(/\.cbz$/i, '')),
       },
       body: buffer,
     });
@@ -844,15 +1170,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ settings, version, requestKey: requestKey() }),
     }),
-  backupExport: async (include?: string[]) => {
-    const { requestId: _requestId, ...backup } = await request<Record<string, unknown>>('/api/v1/backup/export', {
+  backupExportFile: (include: string[], format: 'json' | 'parkbak', password?: string) =>
+    request<Blob>('/api/v1/backup/export-file', {
       method: 'POST',
-      body: JSON.stringify({ include, requestKey: requestKey() }),
-    });
-    return backup;
-  },
-  backupExportParkbakUrl: (include?: string[]) =>
-    API_BASE + '/api/v1/backup/export-file' + (include?.length ? '?include=' + enc(include.join(',')) : ''),
+      body: JSON.stringify({ include, format, password, plaintext: password === undefined }),
+    }),
   backupPreview: (backup: Record<string, unknown>) =>
     request<{
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
@@ -861,7 +1183,7 @@ export const api = {
       preview: true;
       canImport: true;
     }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ backup }) }),
-  backupPreviewParkbak: async (file: File) => {
+  backupPreviewParkbak: async (file: File, password?: string) => {
     const parkbakBase64 = bytesToBase64(await file.arrayBuffer());
     return request<{
       partitions: Record<string, { incoming: number; added: number; replaced: number; retained: number; conflicts: number }>;
@@ -869,18 +1191,18 @@ export const api = {
       restoredSourcesDisabled: boolean;
       preview: true;
       canImport: true;
-    }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ parkbakBase64 }) });
+    }>('/api/v1/backup/import/preview', { method: 'POST', body: JSON.stringify({ parkbakBase64, password }) });
   },
   backupImport: (backup: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/v1/backup/import', {
       method: 'POST',
       body: JSON.stringify({ backup, requestKey: requestKey() }),
     }),
-  backupImportParkbak: async (file: File) => {
+  backupImportParkbak: async (file: File, password?: string) => {
     const parkbakBase64 = bytesToBase64(await file.arrayBuffer());
     return request<Record<string, unknown>>('/api/v1/backup/import', {
       method: 'POST',
-      body: JSON.stringify({ parkbakBase64, requestKey: requestKey() }),
+      body: JSON.stringify({ parkbakBase64, password, requestKey: requestKey() }),
     });
   },
   diagnostics: () => request<Record<string, unknown>>('/api/v1/diagnostics'),
@@ -894,11 +1216,11 @@ export const api = {
       body: JSON.stringify({ requestKey: requestKey() }),
     }),
   gameSavesExport: (gameId: string) =>
-    request<{ saves: Record<string, string> }>('/api/v1/game-sessions/' + enc(gameId) + '/saves'),
-  gameSavesImport: (gameId: string, saves: Record<string, string>) =>
-    request<{ imported: number }>('/api/v1/game-sessions/' + enc(gameId) + '/saves', {
+    request<{source:string;game:string;workId:string;storageId:string;origin:string;localStorage:Record<string,string>}>('/api/v1/game-sessions/' + enc(gameId) + '/saves'),
+  gameSavesImport: (gameId: string, saves: Record<string, unknown>) =>
+    request<{ imported: boolean; keys:number }>('/api/v1/game-sessions/' + enc(gameId) + '/saves', {
       method: 'POST',
-      body: JSON.stringify({ saves, requestKey: requestKey() }),
+      body: JSON.stringify({ ...saves, reload: true, requestKey: requestKey() }),
     }),
   tavernDeleteAsset: (assetId: string, version?: number) =>
     request<{ deleted: boolean }>('/api/v1/tavern/assets/' + enc(assetId), {
@@ -936,11 +1258,15 @@ export const api = {
     }),
 };
 
-export async function allPages<T>(load: (params: { cursor?: string; limit: number }) => Promise<ApiEnvelope<T>>) {
+export async function allPages<T>(
+  load: (params: { cursor?: string; limit: number }) => Promise<ApiEnvelope<T>>,
+  signal?: AbortSignal,
+) {
   const items: T[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const page = await load({ cursor, limit: 200 });
     items.push(...page.items);
     const next = page.page?.nextCursor;
@@ -981,10 +1307,15 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
         signal: active.signal,
       });
       if (response.status === 423) {
+        if (current === generation) active = undefined;
         if (typeof window !== 'undefined') window.dispatchEvent(new Event('hp:app-locked'));
         return;
       }
-      if (response.status === 401) window.dispatchEvent(new Event('hp:unauthorized'));
+      if (response.status === 401) {
+        if (current === generation) active = undefined;
+        if (typeof window !== 'undefined') window.dispatchEvent(new Event('hp:unauthorized'));
+        return;
+      }
       if (!response.ok || !response.body) throw new Error(t('事件连接失败（') + response.status + '）');
       retry = 500;
       const reader = response.body.getReader();
@@ -1032,6 +1363,9 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
               if (id) lastEventId = id;
               continue;
             }
+          if (lastEventId && id && eventType !== 'sync.required' && Number(id) !== Number(lastEventId) + 1) {
+            onEvent({eventType: 'sync.required'});
+          }
             onEvent(event);
             if (id) lastEventId = id;
             if (key) {
@@ -1075,6 +1409,7 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
     signal?.removeEventListener('abort', stop);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', reconnect);
+      window.removeEventListener('hp:resume-read', reconnect);
       window.removeEventListener('pageshow', reconnect);
       window.removeEventListener('pagehide', suspend);
       document.removeEventListener('visibilitychange', reconnect);
@@ -1083,6 +1418,7 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
   signal?.addEventListener('abort', stop, { once: true });
   if (typeof window !== 'undefined') {
     window.addEventListener('online', reconnect);
+    window.addEventListener('hp:resume-read', reconnect);
     window.addEventListener('pageshow', reconnect);
     window.addEventListener('pagehide', suspend);
     document.addEventListener('visibilitychange', reconnect);

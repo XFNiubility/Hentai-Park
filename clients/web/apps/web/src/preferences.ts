@@ -23,13 +23,13 @@ function usePreferenceState(){
    if(saving.current||pending.current.length)return;
    if(running){again=true;return;}
    running=true;
-   try{const value=await api.settings();if(live&&(!snapshot.current||value.version>=snapshot.current.version)){snapshot.current=value;setSettings({...preferenceDefaults,...value.settings});setReady(true);setError('');}}
+   try{const value=await api.settings();if(live&&!pending.current.length&&(!snapshot.current||value.version>=snapshot.current.version)){snapshot.current=value;setSettings({...preferenceDefaults,...value.settings});setReady(true);setError('');}}
    catch(reason){if(live)setError(errorMessage(reason));}
    finally{running=false;if(live&&again){again=false;void reload();}}
   };
   const changed=(event:Event)=>{
    const detail=(event as CustomEvent<{eventTypes?:string[];path?:string}>).detail;
-   if(event.type==='hp:committed'&&detail?.path!=='/api/v1/settings')return;
+   if(event.type==='hp:committed'&&detail?.path!=='/api/v1/settings'&&detail?.path!=='/api/v1/search/history/edit')return;
    const types=detail?.eventTypes;
    if(event.type==='hp:server-update'&&Array.isArray(types)&&!types.some(type=>type==='account.updated'||type==='sync.required'))return;
    void reload();

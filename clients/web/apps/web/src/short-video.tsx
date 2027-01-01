@@ -1,57 +1,218 @@
+import {VerticalComments, VerticalModePrompt} from './vertical-mode.js';
+import {playbackList, type PlaybackRow} from './playback-list.js';
+import { PlaybackSession } from './playback-session.js';
+import type { useSourceFeed } from './source-feed.js';
+import { useVerticalPlayback } from './vertical-playback.js';
 import {usePreferences} from './preferences.js';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api } from './api.js';
+import { api, type ApiWork } from './api.js';
 import { t } from './i18n.js';
+import { NavigationIcon } from './browse-ui.js';
 import { StateView, useAsync } from './page-ui.js';
 import {useSharedState} from './native.js';
-import {workIdentityKey} from '@hentai-park/domain-model';
+import {isWorkBlocked, workIdentityKey} from '@hentai-park/domain-model';
 
-export default function ShortVideoPage({ source, manifest, navigate, renderReader }: { source: string; manifest: Record<string, unknown>; navigate: (href: string) => void; renderReader: (parts: string[],active:boolean) => ReactNode }) {
+export default function ShortVideoPage({ source, manifest, items, collection, navigate, renderReader }: {
+  source: string;
+  manifest: Record<string, unknown>;
+  items: PlaybackRow[];
+  collection: ReturnType<typeof useSourceFeed>;
+  navigate: (href: string, replace?: boolean) => void;
+  renderReader: (parts: string[], active: boolean) => ReactNode;
+}) {
+  const [clean,setClean]=useState(false);
   const prefs=usePreferences();
   const params = new URLSearchParams(window.location.search);
-  const feed = params.get('feed') ?? undefined, link = params.get('link') ?? undefined, filters = params.get('filters') ?? undefined;
-  const cursor = params.get('cursor') ?? undefined, requestedWork = params.get('work') ?? undefined;
-  const scope = JSON.stringify([source, feed, link, filters]);
-  const trail = useRef<Array<{cursor?:string;work?:string}>>([]), priorScope = useRef(scope);
-  if (priorScope.current !== scope) { priorScope.current = scope; trail.current = []; }
-  const list = useAsync(async signal => ({scope, cursor, page: await api.works({source, feed, link, filters, cursor, limit:24}, signal)}), [scope, cursor], undefined, { cacheKey: 'short-video-list:' + JSON.stringify([scope, cursor]) });
-  const page = list.data?.scope === scope && list.data.cursor === cursor ? list.data.page : undefined;
-  const listLoading = list.loading || Boolean(list.data && !page);
-  const items = page?.items ?? [];
+  const requestedWork = params.get('work') ?? undefined;
+  const scope = source;
+  const seed = playbackList(source, requestedWork, 'shortvideo');
+  if (seed) {
+    const seen = new Set(seed.rows.map(item => item.workId));
+    const blocked = new Set([...(collection.data?.items ?? []), ...(collection.data?.sections.flatMap(s => s.items) ?? [])]
+      .filter(item => item.blocked).map(item => item.workId));
+    items = [...seed.rows.filter(item => !blocked.has(item.workId)), ...items.filter(item => !seen.has(item.workId))];
+  }
+  items = items.filter(item => item.workId === requestedWork || !isWorkBlocked(item, prefs.settings));
+  const listLoading = !seed && collection.loading;
   const workId = requestedWork ?? items[0]?.workId;
   const index = items.findIndex(item => item.workId === workId);
-  const href = (work?: string, nextCursor: string | null | undefined = cursor, listMode = false) => {
-    const query = new URLSearchParams();
-    for (const [key, value] of Object.entries({feed,link,filters,cursor:nextCursor,work,view:listMode?'list':undefined})) if (value !== undefined && value !== null) query.set(key,value);
-    return '/source/' + encodeURIComponent(source) + (query.size ? '?' + query.toString() : '');
+  const href = (work?: string, listMode = false) => {
+    const query = new URLSearchParams(params);
+    if (listMode) query.set('view', 'list');
+    else query.delete('view');
+    if (work) {
+      query.set('work', work);
+      const page = collection.data?.cardPages.get(JSON.stringify([source, work]));
+      const cursor = page && collection.data?.pageCursors.get(page);
+      if (cursor && !seed?.origin?.search) query.set('cursor', cursor);
+      else query.delete('cursor');
+    }
+    return '/source/' + encodeURIComponent(source) + (query.size ? '?' + query : '');
   };
   const previous = index > 0 ? href(items[index-1]!.workId) : undefined;
   const next = index >= 0 && index + 1 < items.length ? href(items[index+1]!.workId) : undefined;
-  const nextCursor = page?.page.nextCursor;
-  const nextPage = () => { if (nextCursor) { trail.current.push({cursor,work:items.at(-1)?.workId}); navigate(href(undefined,nextCursor)); } };
-  const previousPage = () => { const previous = trail.current.pop(); if (previous) navigate(href(previous.work,previous.cursor ?? null)); };
-  const step = (direction: number) => { if (listLoading || list.error) return; if (direction < 0) { if (previous) navigate(previous); else previousPage(); } else if (next) navigate(next); else nextPage(); };
-  const stepRef = useRef(step); stepRef.current = step;
-  const surface = useRef<HTMLElement>(null), touch = useRef<{x:number;y:number} | null>(null);
-  useEffect(() => { surface.current?.focus({preventScroll:true}); }, [workId]);
-  const isInteractive = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest('input,textarea,select,button,a,video,audio,[contenteditable="true"],[role="slider"],[role="dialog"]'));
-  const blocksSwipe = (target: EventTarget | null) => target instanceof Element && (Boolean(target.closest('input,textarea,select,button,a,[contenteditable="true"],[role="slider"],[role="dialog"],.media-control-layer,.media-settings')));
+  const nextCursor = collection.cursor;
+  const pending = useRef<{origin?: string; ended: boolean; attempts: number} | undefined>(undefined);
+  const [autoplay, setAutoplay] = useState(false);
+  const resumeAfter = useRef<{scope: string; workId?: string} | undefined>(requestedWork ? {scope} : undefined);
+  const change = (to: string, ended = false) => {
+    if (seed) seed.rows = items;
+    pending.current = undefined;
+    const page = surface.current;
+    const video = page?.querySelector<HTMLVideoElement>('[data-short-video]:not([hidden]) video');
+    const playing = ended || (video && !video.paused && !video.ended);
+    resumeAfter.current = page && playing && !document.hidden && !page.closest('[inert]') &&
+      !document.querySelector('dialog[open]') &&
+      !page.querySelector('[data-short-video]:not([hidden]) .media-settings:not([hidden])')
+      ? {scope, workId} : undefined;
+    navigate(to, true);
+  };
+  const nextPage = (ended = false) => {
+    if ((!nextCursor && !(seed && collection.loading)) || pending.current) return;
+    pending.current = {origin:workId, ended, attempts:1};
+    if (nextCursor) void collection.loadMore();
+  };
   useEffect(() => {
-    const key = (event: KeyboardEvent) => { if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || isInteractive(event.target) || !surface.current?.contains(document.activeElement)) return; if (event.key==='ArrowUp' || event.key==='ArrowDown') { event.preventDefault(); stepRef.current(event.key==='ArrowUp' ? -1 : 1); } };
-    window.addEventListener('keydown',key); return ()=>window.removeEventListener('keydown',key);
-  }, []);
-  const follow = (event: React.MouseEvent<HTMLAnchorElement>) => { if (event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(event.currentTarget.getAttribute('href')!); };
-  return <section ref={surface} className="short-video-page" tabIndex={0} aria-label={t('短视频浏览')} onTouchStart={event=>{if(event.touches.length!==1 || blocksSwipe(event.target)) {touch.current=null;return;} const point=event.touches[0]!;touch.current={x:point.clientX,y:point.clientY};}} onTouchEnd={event=>{const start=touch.current;touch.current=null;const point=event.changedTouches[0];if(!start || !point || event.touches.length)return;const dy=point.clientY-start.y,dx=point.clientX-start.x;if(Math.abs(dy)>90 && Math.abs(dy)>Math.abs(dx)*2)step(dy<0?1:-1);}} onTouchCancel={()=>{touch.current=null;}}>
-    <header className="short-video-header"><h1>{String(manifest.name ?? source)}</h1><nav className="action-row" aria-label={t('短视频导航')}><a href={href(workId,cursor,true)} onClick={follow}>{t('列表')}</a>{workId ? <a href={'/work/'+[source,workId].map(encodeURIComponent).join('/')} onClick={follow}>{t('作品详情')}</a> : null}</nav></header>
-    <StateView loading={listLoading && !requestedWork} error={requestedWork ? undefined : list.error} empty={!items.length && !workId}>{prefs.ready?(index>=0?items.slice(Math.max(0,index-Number(prefs.settings.shortVideoRetainedCount)),index+1+Number(prefs.settings.shortVideoPreloadCount)).map(item=><ShortVideoSlot key={item.workId} source={source} workId={item.workId} active={item.workId===workId} renderReader={renderReader}/>):workId?<ShortVideoSlot key={workId} source={source} workId={workId} active renderReader={renderReader}/>:null):null}</StateView>
-    {requestedWork && list.error ? <StateView loading={false} error={list.error} empty={false}>{null}</StateView> : null}
-    {!listLoading && (!list.error || requestedWork) ? <nav className="short-video-controls" aria-label={t('切换短视频')}>{previous ? <a className="chip" href={previous} onClick={follow}>{t('上一条')}</a> : trail.current.length ? <button className="chip" disabled={Boolean(list.error)} onClick={previousPage}>{t('上一页')}</button> : <button className="chip" disabled>{t('上一条')}</button>}<span role="status">{index>=0 ? (index+1)+' / '+items.length : t('单条播放')}</span>{next ? <a className="chip" href={next} onClick={follow}>{t('下一条')}</a> : nextCursor ? <button className="chip" onClick={nextPage}>{t('加载下一页')}</button> : <button className="chip" disabled>{t(list.error ? '下一条' : '已到末尾')}</button>}</nav> : null}
-  </section>;
+    const request = pending.current;
+    if (!request || collection.loading || collection.loadingMore) return;
+    if (request.origin !== workId || collection.moreError) pending.current = undefined;
+    else if (next) change(next, request.ended);
+    else if (nextCursor && request.attempts++ < 4) void collection.loadMore();
+    else pending.current = undefined;
+  }, [workId, next, nextCursor, collection.loading, collection.loadingMore, collection.moreError]);
+  const step = (direction: number, ended = false) => {
+    if (listLoading || (!seed && collection.error)) return;
+    if (direction < 0) {
+      pending.current = undefined;
+      if (previous) change(previous);
+    } else if (next) change(next, ended);
+    else nextPage(ended);
+  };
+  const chooseMode = !!workId && prefs.settings.verticalPlaybackMode === 'ask';
+  const immersive = prefs.settings.verticalPlaybackMode === 'immersive';
+  const surface = useVerticalPlayback(!chooseMode, (direction, _video, ended) => step(direction, ended), !autoplay);
+  useEffect(() => {
+    const page = surface.current;
+    if (!page || !workId) return;
+    page.focus({preventScroll: true});
+    if (resumeAfter.current?.scope !== scope) resumeAfter.current = undefined;
+    if (!resumeAfter.current || resumeAfter.current.workId === workId) return;
+    const resume = () => {
+      const video = page.querySelector<HTMLVideoElement>('[data-short-video]:not([hidden]) video');
+      if (!video?.readyState || !resumeAfter.current) return;
+      resumeAfter.current = undefined;
+      if (!document.hidden && !page.closest('[inert]') && !document.querySelector('dialog[open]') &&
+          !page.querySelector('[data-short-video]:not([hidden]) .media-settings:not([hidden])'))
+        void video.play().catch(() => {}); // A browser policy denial leaves manual playback available.
+    };
+    page.addEventListener('loadedmetadata', resume, true);
+    resume();
+    return () => page.removeEventListener('loadedmetadata', resume, true);
+  }, [scope, workId, chooseMode]);
+  const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const to = event.currentTarget.getAttribute('href')!;
+    if (to === previous || to === next) change(to);
+    else navigate(to);
+  };
+  if (chooseMode && !prefs.ready && !prefs.error) return <StateView loading empty={false}>{null}</StateView>;
+  if (chooseMode) return <VerticalModePrompt cancel={() => navigate(href(workId,true), true)} />;
+  return <PlaybackSession key={source}><section data-vertical-playback data-immersive={immersive} data-clean={clean} ref={surface} className="short-video-page"
+    tabIndex={0} aria-label={t('短视频浏览')}>
+    <header className="short-video-header">
+      <h1 dir="auto">{String(manifest.name ?? source)}</h1>
+      <nav className="action-row" aria-label={t('短视频导航')}>
+        <label><input type="checkbox" checked={autoplay} onChange={e => setAutoplay(e.currentTarget.checked)} />{t('自动连播')}</label>
+        <a href={href(workId,true)} onClick={follow} title={t('列表')}>
+          <NavigationIcon name="list" /><span>{t('列表')}</span>
+        </a>
+        {!immersive && workId && <a href={'/work/'+[source,workId].map(encodeURIComponent).join('/')} onClick={follow} title={t('作品详情')}>
+          <NavigationIcon name="info" /><span>{t('作品详情')}</span>
+        </a>}
+      </nav>
+    </header>
+    <StateView loading={listLoading && !requestedWork} error={requestedWork ? undefined : collection.error} empty={!items.length && !workId}>
+      {prefs.ready && (index >= 0
+        ? items.slice(Math.max(0, index - Number(prefs.settings.shortVideoRetainedCount)),
+            index + 1 + (prefs.settings.dataSavingMode === 'off' ? Number(prefs.settings.shortVideoPreloadCount) : 0)).map(item =>
+            <ShortVideoSlot key={item.workId} source={source} workId={item.workId} summary={'capabilities' in item && item.capabilities ? item as ApiWork : undefined}
+              active={item.workId === workId} renderReader={renderReader} />)
+        : workId && !listLoading
+          ? <ShortVideoSlot key={workId} source={source} workId={workId} active renderReader={renderReader} />
+          : null)}
+    </StateView>
+    {requestedWork && collection.error ? <StateView loading={false} error={collection.error} empty={false}>{null}</StateView> : null}
+    {collection.moreError ? <StateView loading={false} error={collection.moreError} empty={false}>{null}</StateView> : null}
+    {!listLoading && (!collection.error || requestedWork || seed) ? <nav className="short-video-controls" aria-label={t('切换短视频')}>
+      {workId && <button type="button" className="chip short-video-floating-toggle" aria-pressed={clean} onClick={()=>setClean(!clean)}>{t(clean?'带信息':'仅视频')}</button>}
+      {previous ? (
+        <a className="chip" href={previous} onClick={follow}><StepLabel previous label={t('上一条')} /></a>
+      ) : (
+        <button className="chip" disabled><StepLabel previous label={t('上一条')} /></button>
+      )}
+      <span role="status">{index >= 0 ? <bdi dir="ltr">{index + 1} / {items.length}</bdi> : t('单条播放')}</span>
+      {next ? (
+        <a className="chip" href={next} onClick={follow}><StepLabel label={t('下一条')} /></a>
+      ) : nextCursor ? (
+        <button className="chip" disabled={collection.loadingMore} onClick={() => nextPage()}><StepLabel label={t('加载下一页')} /></button>
+      ) : (
+        <button className="chip" disabled><StepLabel label={t(collection.error ? '下一条' : '已到末尾')} /></button>
+      )}
+    </nav> : null}
+  </section></PlaybackSession>;
 }
 
-function ShortVideoSlot({source,workId,active,renderReader}:{source:string;workId:string;active:boolean;renderReader:(parts:string[],active:boolean)=>ReactNode}){
- const content=useAsync(async signal=>{const work=await api.work(source,workId,signal);if(work.capabilities.metadataOnly)return undefined;const chapters=await api.chapters(source,workId,{},signal);const chapter=chapters.items.find(item=>!item.nodeType||item.nodeType==='video');if(!chapter)throw Error(t('此作品没有可播放的视频'));return {work,chapter};},[source,workId],undefined,{cacheKey:'short-video-work:'+JSON.stringify([source,workId])});
+function StepLabel({ previous = false, label }: { previous?: boolean; label: string }) {
+  return <>
+    <NavigationIcon name={previous ? 'up' : 'down'} />
+    <span className="short-step-label">{label}</span>
+  </>;
+}
+
+function ShortVideoSlot({source, workId, summary, active, renderReader}: {
+  source: string;
+  workId: string;
+  summary?: ApiWork;
+  active: boolean;
+  renderReader: (parts: string[], active: boolean) => ReactNode;
+}) {
+ const content = useAsync(async signal => {
+   const work = summary ?? await api.shortVideoSummary(source, workId, signal);
+   if (work.capabilities.metadataOnly) return undefined;
+   return {work, chapter: {chapterId: '_', title: work.title}};
+ }, [source, workId, summary]);
  const shared=useSharedState(),entry=shared.collections[workIdentityKey({source,id:workId})];const [busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const saveFavorite=async()=>{if(!content.data||busy)return;setBusy(true);setNotice('');try{await api.setLibrary({source,workId,favorite:!entry?.favorite,version:entry?.version??0});window.dispatchEvent(new Event('hp:invalidate'));}catch(error){setNotice(error instanceof Error?error.message:t('操作未完成，请重试。'));}finally{setBusy(false);}}; const download=async()=>{if(!content.data||busy)return;setBusy(true);setNotice('');try{await api.createDownload({source,workId,chapterId:content.data.chapter.chapterId,variant:'original'});window.dispatchEvent(new Event('hp:invalidate'));setNotice(t('已加入下载队列'));}catch(error){setNotice(error instanceof Error?error.message:t('操作未完成，请重试。'));}finally{setBusy(false);}};
- return <div hidden={!active} data-short-video={workId} aria-hidden={!active}><StateView loading={content.loading} error={content.error} empty={false}>{content.data&&(active||content.data.work.capabilities.videos)?<div className="short-video-stage"><header className="short-video-overlay"><h2>{content.data.work.title}</h2><p>{content.data.work.subtitle??content.data.chapter.title??''}</p><div className="action-row"><button className="chip" disabled={busy||!shared.collectionsReady} aria-pressed={entry?.favorite===true} onClick={()=>void saveFavorite()}>{t(entry?.favorite?'已收藏':'收藏')}</button>{content.data.work.capabilities.videos?<button className="chip" disabled={busy} onClick={()=>void download()}>{t('下载')}</button>:null}<a className="chip" href={'/work/'+[source,workId].map(encodeURIComponent).join('/')}>{t('打开作品')}</a></div>{notice?<p role="status">{notice}</p>:null}</header>{renderReader([source,workId,content.data.chapter.chapterId].map(encodeURIComponent),active)}</div>:null}</StateView></div>;
+ const immersive = usePreferences().settings.verticalPlaybackMode === 'immersive';
+ const work = content.data?.work;
+ const favorite = <button className="chip" disabled={busy || !shared.collectionsReady}
+   aria-pressed={entry?.favorite === true} onClick={() => void saveFavorite()}>{t(entry?.favorite ? '已收藏' : '收藏')}</button>;
+ const downloadAction = work?.capabilities.videos &&
+   <button className="chip" disabled={busy} onClick={event => {
+     event.currentTarget.closest('details')?.removeAttribute('open');
+     void download();
+   }}>{t('下载')}</button>;
+ return <div hidden={!active} data-short-video={workId} aria-hidden={!active}>
+   <StateView loading={content.loading} error={content.error} empty={false}>
+     {work && content.data && (active || work.capabilities.videos) && <div className="short-video-stage">
+       <header className="short-video-overlay">
+         <h2 dir="auto">{work.title}</h2>
+         {[work.subtitle,work.summary].filter((text,i,all) => text?.trim() && text.trim() !== work.title.trim() && all.indexOf(text) === i)
+           .map(text => <p dir="auto" key={text}>{text}</p>)}
+         {!immersive && <div className="action-row">{favorite}{downloadAction}</div>}
+         {notice && <p role="status">{notice}</p>}
+       </header>
+       {immersive && active && <>
+         {downloadAction && <details className="vertical-more"><summary>{t('更多')}</summary>{downloadAction}</details>}
+         <div className="vertical-social">
+           {favorite}
+           {work.capabilities.comments && work.commentsAvailable !== false &&
+             <VerticalComments source={source} workId={workId} url={work.sourceUrl} />}
+         </div>
+       </>}
+       {renderReader([source,workId,content.data.chapter.chapterId].map(encodeURIComponent),active)}
+     </div>}
+   </StateView>
+ </div>;
 }

@@ -58,13 +58,17 @@ export function legacyInvocation(manifest: PluginManifest, method: string, param
   const path = method==='albumChunk'?'subscription.mediaChunk':method === 'subscription' ? 'subscription.posts'
     : method === 'album' ? 'subscription.media'
     : method === 'subscriptionUpdates' ? 'updateSubscriptions.check' : method === 'rankings' ? (value.queryOptions === true ? 'rankingOptions' : 'ranking') : method;
+  if (method === 'reverseSearchMore') return { path, args: [params, { batchSize: 20 }] };
   if (Array.isArray(value.args)) return { path, args: value.args };
   let args: unknown[];
   switch (method) {
-    case 'random': args=[]; break;
+    case 'random': args=[value]; break;
     case 'resolveContentLink': args=[value.url??params]; break;
     case 'resolveLink': args=[value.id??value.workId??params]; break;
     case 'thumbnails': args=[value.id??value.workId,value.page??1]; break;
+    case 'favoriteFolders': args=[]; break;
+    case 'favorites': args=[value]; break;
+    case 'danmaku':
     case 'comments':
     case 'interaction':
     case 'related': args=[value.id??value.workId,value.request??value]; break;

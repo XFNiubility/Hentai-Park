@@ -1,14 +1,26 @@
+// 执行受限的浏览器网络请求。对照文档状态及调用时限，将未解决的验证交还给发起页面。
 import dns from 'node:dns/promises';
+import { createHash } from 'node:crypto';
 import {
+  BrowserDocumentQueue,
   validateNetworkUrl,
   hostAllowed,
   responseChallenge,
+  inspectVerificationDocument,
   type SourceBrowserExecutor,
   type SourceBrowserInput,
+  type BrowserNetworkResponse,
   type NetworkResponse,
 } from '@hentai-park/source-host';
 import { toAbortError } from '@hentai-park/source-contract';
-import { createGuardedContext, type GuardedPageContext } from './guarded-context.js';
+import {
+  // 全局释放后回收无人使用的浏览器，避免进程等待空闲超时。
+  closeIdleSharedBrowsers,
+  // 为文档和媒体请求创建受网络策略约束的上下文。
+  createGuardedContext,
+  // 记录执行器持有的页面及其关闭接口。
+  type GuardedPageContext,
+} from './guarded-context.js';
 import { confirmPage, browserOperationError } from './confirmation.js';
 import type { Response } from 'playwright';
 import { waitForChallenge, challengeFailure } from './challenge.js';
@@ -18,11 +30,17 @@ type RequestHandlers = {
   response: (request: { url: string; method?: string }, response: NetworkResponse) => Promise<void>;
 };
 
+const maxDocumentSessions = 8;
+const maxResourceSessions = 4;
+const idleSessionMs = 60_000;
+
 type BrowserDocSession = {
   guarded: GuardedPageContext;
   handlers: RequestHandlers;
   signature: string;
   cookies: string;
+  restoreCookies?: boolean;
+  confirmationReady?: boolean;
   idle?: ReturnType<typeof setTimeout>;
   busy: boolean;
 };
@@ -49,7 +67,16 @@ const cookieKey = (cookies: SourceBrowserInput['cookies']) =>
   );
 
 const failure = (code: string) =>
-  Object.assign(new Error('Browser network request failed'), { code, retryable: ['NETWORK', 'TIMEOUT'].includes(code) });
+  Object.assign(new Error('Browser network request failed'), { code, retryable: ['NETWORK', 'TIMEOUT', 'RATE_LIMITED'].includes(code) });
+
+function retryAfterDeadline(value: string | undefined) {
+  const text = value?.trim();
+  if (!text) return;
+  const now = Date.now();
+  const until = /^\d+$/.test(text) ? now + Number(text) * 1000 :
+    text.endsWith(' GMT') ? Date.parse(text) : NaN;
+  if (Number.isFinite(until) && until > now) return Math.min(until, now + 10 * 60_000);
+}
 
 const operationError = (error: unknown, guarded?: GuardedPageContext) => {
   const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
@@ -64,7 +91,8 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
   private readonly sessions = new Map<string, BrowserDocSession>();
   private readonly resourceSessions = new Map<string, ResourceFetchSession>();
   private readonly resourceInitLocks = new Map<string, Promise<ResourceFetchSession>>();
-  private readonly queues = new Map<string, Promise<void>>();
+  private readonly documents = new BrowserDocumentQueue();
+  private readonly readLimits = new Map<string, { source: string; until: number }>();
   private creatingSessions = 0;
 
   constructor(
@@ -76,7 +104,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
     } = {},
   ) {}
 
-  async request(input: SourceBrowserInput): Promise<NetworkResponse & { cookies?: SourceBrowserInput['cookies'] }> {
+  async request(input: SourceBrowserInput): Promise<BrowserNetworkResponse> {
     const abort = new AbortController();
     const signal = AbortSignal.any([
       abort.signal,
@@ -85,44 +113,12 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
     ]);
     this.pending.set(abort, input.source);
 
-    if (input.resource) {
-      try {
-        signal.throwIfAborted();
-        return await this.executeResource(input, signal);
-      } finally {
-        this.pending.delete(abort);
-      }
-    }
-
-    const previous = this.queues.get(input.source);
-    let unlock: () => void = () => {};
-    const turn = new Promise<void>((resolve) => {
-      unlock = resolve;
-    });
-    const tail = (previous ?? Promise.resolve()).then(() => turn);
-    this.queues.set(input.source, tail);
     try {
-      if (previous) {
-        await new Promise<void>((resolve, reject) => {
-          const cancel = () => {
-            signal.removeEventListener('abort', cancel);
-            reject(toAbortError(signal));
-          };
-          signal.addEventListener('abort', cancel, { once: true });
-          previous.then(() => {
-            signal.removeEventListener('abort', cancel);
-            resolve();
-          });
-          if (signal.aborted) cancel();
-        });
-      }
-      signal.throwIfAborted();
-      return await this.executeDocument(input, signal);
+      if (signal.aborted) throw toAbortError(signal);
+      if (input.resource) return await this.executeResource(input, signal);
+      // 独立使用执行器时也要保护页面，不能让两个导航同时占用一个标签页。
+      return await this.documents.run(input.source, signal, () => this.executeDocument(input, signal));
     } finally {
-      unlock();
-      void tail.then(() => {
-        if (this.queues.get(input.source) === tail) this.queues.delete(input.source);
-      });
       this.pending.delete(abort);
     }
   }
@@ -177,7 +173,9 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       target.origin === origin.origin &&
       hostAllowed(origin.hostname, manifest.domains);
 
-    const poolKey = `${input.source}|${origin.origin}|${imageSession ? 'cred' : 'anon'}`;
+    // 同源封面凭据更换后，旧请求可以自然结束，新请求不能借用旧账号页面。
+    const partition = imageSession ? createHash('sha256').update(cookieKey(input.cookies)).digest('hex') : 'anon';
+    const poolKey = JSON.stringify([input.source, origin.href, input.image === true, input.session === true, partition]);
 
     const getOrCreateSession = async (): Promise<ResourceFetchSession> => {
       const existing = this.resourceSessions.get(poolKey);
@@ -186,13 +184,15 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         existing.idle = undefined;
         return existing;
       }
-      if (existing) {
-        await this.retireResourceSession(poolKey, existing);
-      }
+      if (existing) await this.retireResourceSession(poolKey, existing);
       const pendingInit = this.resourceInitLocks.get(poolKey);
       if (pendingInit) return pendingInit;
 
       const initPromise = (async (): Promise<ResourceFetchSession> => {
+        if (this.resourceSessions.size + this.resourceInitLocks.size >= maxResourceSessions) {
+          const idle = [...this.resourceSessions].find(([, value]) => value.idle && value.activeCount === 0);
+          if (idle) await this.retireResourceSession(...idle);
+        }
         const resourceUrls = new Set<string>();
         const inFlightHeaders = new Map<string, Record<string, string>>();
         const inFlightCaptured = new Map<string, NetworkResponse>();
@@ -224,6 +224,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         };
 
         const guarded = await createGuardedContext({
+          slotSignal: signal,
           domains: manifest.domains,
           navigationDomains: originDomains,
           frameDomains: [...(manifest.frameDomains ?? []), 'challenges.cloudflare.com'],
@@ -236,15 +237,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
           browserNetwork: !this.options.transport,
           prepareRequest,
           response: responseReceived,
-          ...(this.options.transport
-            ? {
-                transport: async (raw: import('@hentai-park/source-host').NetworkRequest, domains: string[]) => {
-                  const res = await this.options.transport!({ ...raw, headers: await prepareRequest(raw) }, domains);
-                  await responseReceived(raw, res);
-                  return res;
-                },
-              }
-            : {}),
+          transport: this.options.transport,
         });
 
         this.contexts.set(guarded, input.source);
@@ -253,15 +246,20 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
           if (res.request().isNavigationRequest() && res.frame() === guarded.page.mainFrame()) docResponse = res;
         };
         guarded.page.on('response', onRes);
+        const cancel = () => { void guarded.close().catch(() => {}); };
+        signal.addEventListener('abort', cancel, { once: true });
         try {
+          signal.throwIfAborted();
           const deadline = Date.now() + 25000;
           await guarded.page.goto(origin.href, { waitUntil: 'domcontentloaded', timeout: 25000 });
           await waitForChallenge(guarded.page, () => docResponse, signal, 'bootstrap', deadline);
+          signal.throwIfAborted();
         } catch (err) {
           this.contexts.delete(guarded);
           await guarded.close();
-          throw err;
+          throw signal.aborted ? toAbortError(signal) : err;
         } finally {
+          signal.removeEventListener('abort', cancel);
           guarded.page.off('response', onRes);
         }
 
@@ -346,7 +344,9 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         throw challengeFailure(remaining, 'completed-document');
       }
       await validateNetworkUrl(response.url, allowedResourceDomains, lookup);
-      const cookies = imageSession
+      const success = response.status >= 200 && response.status < 300;
+      if (!success && imageSession) await this.retireResourceSession(poolKey, resSession);
+      const cookies = imageSession && success
         ? (await resSession.guarded.context.cookies([origin.href])).filter((cookie) =>
             hostAllowed(cookie.domain.replace(/^\./, ''), manifest.domains),
           )
@@ -364,23 +364,50 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       resSession.resourceUrls.delete(target.href);
       resSession.activeCount = Math.max(0, resSession.activeCount - 1);
       if (resSession.activeCount === 0 && this.resourceSessions.get(poolKey) === resSession) {
-        resSession.idle = setTimeout(() => {
-          if (resSession.activeCount === 0) {
-            void this.retireResourceSession(poolKey, resSession).catch(() => {});
-          }
-        }, 60000);
-        resSession.idle.unref();
+        if (this.resourceSessions.size > maxResourceSessions || resSession.guarded.page.isClosed()) {
+          await this.retireResourceSession(poolKey, resSession);
+        } else {
+          this.resourceSessions.delete(poolKey);
+          this.resourceSessions.set(poolKey, resSession);
+          resSession.idle = setTimeout(() => {
+            if (resSession.activeCount === 0 && this.resourceSessions.get(poolKey) === resSession) {
+              void this.retireResourceSession(poolKey, resSession).catch(() => {});
+            }
+          }, idleSessionMs);
+          resSession.idle.unref();
+        }
       }
     }
+  }
+
+  // 只运行一次原始 GET。重新导航以获取真实的业务响应，绝不直接返回人工操作后的落地页。
+  async resumeVerifiedRead(input: SourceBrowserInput, guarded: GuardedPageContext, lifetime: AbortSignal) {
+    const { request } = input;
+    if (input.resource || (request.method ?? 'GET').toUpperCase() !== 'GET' ||
+        request.body != null || request.bodyBase64 != null || request.connectAddress || !guarded.resumeRead) {
+      throw failure('BLOCKED');
+    }
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(45000), ...(request.signal ? [request.signal] : [])]);
+    signal.throwIfAborted();
+    return this.executeDocument(input, signal, guarded);
   }
 
   private async executeDocument(
     input: SourceBrowserInput,
     signal: AbortSignal,
-  ): Promise<NetworkResponse & { cookies?: SourceBrowserInput['cookies'] }> {
+    verified?: GuardedPageContext,
+  ): Promise<BrowserNetworkResponse> {
     const { manifest, request } = input;
     const lookup = this.options.lookup ?? dns.lookup;
     const target = (await validateNetworkUrl(request.url, manifest.domains, lookup)).target;
+    const read = !verified && ['GET', 'HEAD'].includes((request.method ?? 'GET').toUpperCase()) &&
+      request.body == null && request.bodyBase64 == null;
+    const limitKey = JSON.stringify([input.source, target.origin]);
+    if (read) {
+      const limit = this.readLimits.get(limitKey);
+      if (limit && limit.until > Date.now()) throw failure('RATE_LIMITED');
+      if (limit) this.readLimits.delete(limitKey);
+    }
     const homepage = new URL(manifest.homepage);
     const fallbackOrigin = hostAllowed(homepage.hostname, manifest.domains)
       ? homepage.href
@@ -407,7 +434,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       throw failure('CONFIG');
     }
 
-    let guarded: GuardedPageContext | undefined;
+    let guarded = verified;
     let fetching = false;
     let applied = false;
     let expected = target.href;
@@ -449,7 +476,12 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       const handlers: RequestHandlers = { prepare: prepareRequest, response: responseReceived };
       let reuseDocument = false;
 
-      session = this.sessions.get(input.source);
+      if (verified) {
+        verified.resumeRead!([...(manifest.frameDomains ?? []), 'challenges.cloudflare.com'], {
+          prepareRequest, response: responseReceived,
+        });
+      }
+      session = verified ? undefined : this.sessions.get(input.source);
       if (session && (session.signature !== signature || session.cookies !== cookieKey(input.cookies) || session.guarded.page.isClosed())) {
         await this.retire(input.source, session);
         session = undefined;
@@ -461,18 +493,28 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         session.handlers.response = responseReceived;
         guarded = session.guarded;
         guarded.resetError();
-        reuseDocument = !confirmation && new URL(guarded.page.url()).origin === origin.origin;
-      } else if (this.sessions.size + this.creatingSessions >= 8) {
+        if (session.restoreCookies) {
+          // 宿主可能收紧 Secure 属性或合并同名条目。先停止旧文档，再用已确认的快照替换。
+          signal.throwIfAborted();
+          await guarded.page.goto('about:blank', { waitUntil: 'commit', timeout: 2000 });
+          await guarded.context.clearCookies();
+          if (input.cookies.length) await guarded.context.addCookies(input.cookies);
+          session.restoreCookies = false;
+        } else {
+          reuseDocument = !confirmation && new URL(guarded.page.url()).origin === origin.origin;
+        }
+      } else if (!verified && this.sessions.size + this.creatingSessions >= maxDocumentSessions) {
         const idle = [...this.sessions].find(([, value]) => !value.busy);
         if (idle) await this.retire(...idle);
       }
-      if (!session) {
+      if (!verified && !session) {
         this.creatingSessions++;
         reserved = true;
       }
 
       if (!guarded) {
         guarded = await createGuardedContext({
+          slotSignal: signal,
           domains: manifest.domains,
           navigationDomains: manifest.domains,
           frameDomains: [...(manifest.frameDomains ?? []), 'challenges.cloudflare.com'],
@@ -483,18 +525,10 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
           browserNetwork: !this.options.transport,
           prepareRequest: (raw) => handlers.prepare(raw),
           response: (raw, res) => handlers.response(raw, res),
-          ...(this.options.transport
-            ? {
-                transport: async (raw: import('@hentai-park/source-host').NetworkRequest, domains: string[]) => {
-                  const res = await this.options.transport!({ ...raw, headers: await handlers.prepare(raw) }, domains);
-                  await handlers.response(raw, res);
-                  return res;
-                },
-              }
-            : {}),
+          transport: this.options.transport,
         });
       }
-      if (!session) {
+      if (!verified && !session) {
         session = { guarded, handlers, signature, cookies: cookieKey(input.cookies), busy: true };
         this.sessions.set(input.source, session);
       }
@@ -514,37 +548,77 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       };
       guarded.page.on('response', onResponse);
 
-      const bootstrap = documentRequest && !confirmation ? target : origin;
+      // 上次同源文档已完成确认且目标仍携带全部必要 Cookie 时，不重复加载首页。
+      // 目标页自身仍须通过验证、确认层、正文和必要 Cookie 检查。
+      let confirmedSession = false;
+      const requiredCookies = confirmation?.requiredCookies;
+      if (documentRequest && session?.confirmationReady && requiredCookies?.length) {
+        const active = await guarded.context.cookies([target.href]);
+        confirmedSession = requiredCookies.every(name => active.some(cookie => cookie.name === name && cookie.value));
+      }
+      const bootstrap = documentRequest && (!confirmation || verified || confirmedSession) ? target : origin;
       let documentContext = !reuseDocument && documentRequest && target.href === bootstrap.href;
       fetching = documentContext;
-      // Align with Android 35s browser verification budget so Turnstile has time to settle
       const deadline = Date.now() + 30000;
       if (!reuseDocument) {
         await guarded.page.goto(bootstrap.href, {
           waitUntil: 'domcontentloaded',
           timeout: Math.max(1, deadline - Date.now()),
         });
-        await waitForChallenge(guarded.page, () => documentResponse, signal, 'bootstrap', deadline);
+        await waitForChallenge(guarded.page, () => documentResponse, signal, 'bootstrap', deadline, request.challengeDeadlineAt, request.reportStage, confirmation?.readySelector);
       }
 
       let confirmedOrigin = false;
+      let confirmationReady = false;
       const confirmDocument = async () => {
         if (confirmation) {
-          let acted = false;
+          let observedUntil: number | undefined;
           let gateSeen = false;
+          let acted = false;
+          let stable: { url: string; documentId: number; since: number } | undefined;
+          const required = confirmation.requiredCookies ?? [];
           for (;;) {
-            await waitForChallenge(guarded!.page, () => documentResponse, signal, 'confirmation', deadline);
-            const state = await confirmPage(
-              guarded!.page,
-              confirmation,
+            signal.throwIfAborted();
+            await waitForChallenge(guarded!.page, () => documentResponse, signal, 'confirmation', deadline, request.challengeDeadlineAt, request.reportStage, confirmation?.readySelector);
+            const state = await confirmPage(guarded!.page, confirmation, origin.href,
               !acted && (!confirmation.auto?.birthDate || this.options.adultConfirmed?.() === true),
-              Math.max(1, deadline - Date.now()),
-            );
+              Math.max(1, deadline - Date.now()));
+            if (!state.valid) throw failure('VERIFICATION_REQUIRED');
+            if (state.gate) observedUntil ??= Date.now() + 4000;
+            if (state.gate) request.reportStage?.('confirmation');
             gateSeen = gateSeen || state.gate;
+            // 与挑战页相同，仅在确实能看到确认层时提前回传给业务调用。
+            if (state.gate && request.challengeDeadlineAt && Date.now() >= request.challengeDeadlineAt - 1000) {
+              throw failure('VERIFICATION_REQUIRED');
+            }
+            // 页面与 Cookie 可能先后就绪。同址刷新也要重新计时，不重复执行确认操作。
+            if (state.gate || !state.ready) stable = undefined;
+            if (state.acted) acted = state.navigated ? false : true;
+            if (!state.gate && state.ready && (gateSeen || required.length)) {
+              const url = guarded!.page.url();
+              const cookies = await guarded!.context.cookies([url]);
+              const now = Date.now();
+              signal.throwIfAborted();
+              if (now >= Math.min(deadline, request.challengeDeadlineAt ?? deadline)) throw failure('VERIFICATION_REQUIRED');
+              if (url !== guarded!.page.url() ||
+                  required.some((name) => !cookies.some((cookie) => cookie.name === name && cookie.value))) {
+                stable = undefined;
+              } else if (stable?.url !== url || stable.documentId !== state.documentId) {
+                stable = { url, documentId: state.documentId!, since: now };
+              }
+              if (!stable || now - stable.since < 500) {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                continue;
+              }
+            }
             if (!state.gate) {
+              if (gateSeen && state.ready) request.reportStage?.('resuming');
               if (documentContext) {
                 const html = await guarded!.page.evaluate(() => document.contentType === 'text/html');
-                if (state.ready || confirmedOrigin || !html || (documentResponse?.status() ?? 200) >= 400) break;
+                if (state.ready || confirmedOrigin || !html || (documentResponse?.status() ?? 200) >= 400) {
+                  confirmationReady = state.ready && html && required.length > 0;
+                  break;
+                }
               } else if (state.ready || !gateSeen) {
                 if (!documentRequest) break;
                 if (state.ready) {
@@ -555,20 +629,20 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
                 }
                 documentContext = true;
                 fetching = true;
-                acted = false;
+                observedUntil = undefined;
                 gateSeen = false;
+                acted = false;
                 if (guarded!.page.url() !== target.href) {
                   await guarded!.page.goto(target.href, {
                     waitUntil: 'domcontentloaded',
                     timeout: Math.max(1, deadline - Date.now()),
                   });
                 }
-                await waitForChallenge(guarded!.page, () => documentResponse, signal, 'target-document', deadline);
+                await waitForChallenge(guarded!.page, () => documentResponse, signal, 'target-document', deadline, request.challengeDeadlineAt, request.reportStage, confirmation.readySelector);
                 continue;
               }
             }
-            if ((state.gate && !state.acted && !acted) || Date.now() >= deadline) throw failure('VERIFICATION_REQUIRED');
-            acted = state.navigated ? false : acted || state.acted;
+            if (Date.now() >= Math.min(deadline, observedUntil ?? deadline)) throw failure('VERIFICATION_REQUIRED');
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
           if (documentContext || gateSeen) {
@@ -589,24 +663,21 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
             timeout: Math.max(1, deadline - Date.now()),
           });
         }
-        await waitForChallenge(guarded.page, () => documentResponse, signal, 'target-document', deadline);
+        await waitForChallenge(guarded.page, () => documentResponse, signal, 'target-document', deadline, request.challengeDeadlineAt, request.reportStage);
       }
       await confirmDocument();
 
-      const readDocument = async (): Promise<NetworkResponse> => {
+      const readDocument = async (): Promise<NetworkResponse & { embedded?: boolean }> => {
         if (!documentResponse) throw guarded!.lastError ?? failure('NETWORK');
-        const current = await guarded!.page.evaluate(() => ({
-          url: location.href,
-          type: document.contentType,
-          body: document.documentElement.outerHTML,
-        }));
-        if (current.url !== documentResponse.url()) throw guarded!.lastError ?? failure('NETWORK');
+        const navigation = documentResponse;
+        const current = await guarded!.page.evaluate(inspectVerificationDocument, { readySelector: confirmation?.readySelector });
+        if (navigation !== documentResponse || current.url !== navigation.url()) throw guarded!.lastError ?? failure('NETWORK');
         const headers = await documentResponse.allHeaders();
         delete headers['content-length'];
         delete headers['content-encoding'];
-        const body = current.type === 'text/html' ? Buffer.from(current.body) : await documentResponse.body();
+        const body = current.type === 'text/html' ? Buffer.from(current.html) : await navigation.body();
         if (body.length > 32 * 1024 * 1024) throw failure('PARSE');
-        return { status: documentResponse.status(), headers, body: body.toString('base64'), url: current.url };
+        return { status: navigation.status(), headers, body: body.toString('base64'), url: current.url, embedded: current.embedded };
       };
 
       let response: NetworkResponse | undefined;
@@ -630,17 +701,22 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
               for (let i = 0; i < bytes.length; i += 16384) {
                 body += String.fromCharCode(...bytes.subarray(i, i + 16384));
               }
-              const gate = Boolean(
-                data.confirmationSelector &&
-                  result.headers.get('content-type')?.includes('text/html') &&
-                  new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/html').querySelector(data.confirmationSelector),
-              );
+              let gate = false;
+              let hiddenGate = false;
+              if (data.confirmationSelector && /^text\/html\b/i.test(result.headers.get('content-type') ?? '')) {
+                const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/html');
+                const gates = Array.from(doc.querySelectorAll<HTMLElement>(data.confirmationSelector));
+                hiddenGate = gates.length > 0 && Boolean(data.readySelector && doc.querySelector(data.readySelector)) &&
+                  gates.every((el) => el.closest('[hidden]') || el.style.display === 'none');
+                gate = gates.length > 0 && !hiddenGate;
+              }
               return {
                 status: result.status,
                 headers: Object.fromEntries(result.headers.entries()),
                 body: btoa(body),
                 url: result.url,
                 gate,
+                hiddenGate,
               };
             },
             {
@@ -649,10 +725,11 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
               headers: request.headers,
               body: request.body,
               confirmationSelector: confirmation?.selector,
+              readySelector: confirmation?.readySelector,
             },
           );
         response = await fetchTarget();
-        const classify = () => responseChallenge({ ...response!, body: Buffer.from(response!.body, 'base64').toString('utf8') });
+        const classify = () => responseChallenge({ ...response!, readySelector: confirmation?.readySelector, body: Buffer.from(response!.body, 'base64').toString('utf8') });
         const challenge = classify();
         const gate = (response as NetworkResponse & { gate?: boolean }).gate;
         if (challenge || gate) {
@@ -662,34 +739,64 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
             ((['GET', 'HEAD'].includes(method) && request.body === undefined) ||
               (method === 'POST' && request.readOnly === true && typeof request.body === 'string' && Buffer.byteLength(request.body) <= 2 * 1024 * 1024));
           if (challenge === 'BLOCKED' || !safe) throw challengeFailure(challenge ?? 'VERIFICATION_REQUIRED', 'target-response');
+          request.reportStage?.(challenge ? 'challenge' : 'confirmation');
           await guarded.page.goto(target.href, {
             waitUntil: 'domcontentloaded',
             timeout: Math.max(1, deadline - Date.now()),
           });
-          await waitForChallenge(guarded.page, () => documentResponse, signal, 'target-recovery', deadline);
+          await waitForChallenge(guarded.page, () => documentResponse, signal, 'target-recovery', deadline, request.challengeDeadlineAt, request.reportStage, confirmation?.readySelector);
           documentContext = true;
           await confirmDocument();
           if (signal.aborted) throw toAbortError(signal);
+          request.reportStage?.('resuming');
           response = documentRequest ? await readDocument() : await fetchTarget();
           const repeated = classify();
           if (repeated) throw challengeFailure(repeated, 'target-replay');
         }
         if ((response as NetworkResponse & { gate?: boolean }).gate) throw failure('VERIFICATION_REQUIRED');
+        if ((response as NetworkResponse & { hiddenGate?: boolean }).hiddenGate && confirmation?.requiredCookies?.length) {
+          const active = await guarded.context.cookies([response.url]);
+          if (confirmation.requiredCookies.some((name) => !active.some((cookie) => cookie.name === name && cookie.value))) {
+            throw failure('VERIFICATION_REQUIRED');
+          }
+        }
       }
 
       if (!response) throw guarded.lastError ?? failure('NETWORK');
-      const remaining = responseChallenge({ ...response, body: Buffer.from(response.body, 'base64').toString('utf8') });
+      const remaining = responseChallenge({ ...response, readySelector: confirmation?.readySelector, body: Buffer.from(response.body, 'base64').toString('utf8') });
       if (remaining) throw challengeFailure(remaining, 'completed-document');
-      await validateNetworkUrl(response.url, manifest.domains, lookup);
-      const cookies = (await guarded.context.cookies()).filter((cookie) =>
-        hostAllowed(cookie.domain.replace(/^\./, ''), manifest.domains),
-      );
-      if (session) session.cookies = cookieKey(cookies);
-      succeeded = true;
+      const final = await validateNetworkUrl(response.url, manifest.domains, lookup);
+      // 首次限流仍将原响应交给插件。后续同站同源读取遵守服务器给出的时间，不自动重放。
+      if (read && response.status === 429 && final.target.origin === target.origin && !signal.aborted) {
+        const until = retryAfterDeadline(response.headers['retry-after']);
+        if (until) {
+          if (this.readLimits.size >= 64) this.readLimits.delete(this.readLimits.keys().next().value!);
+          this.readLimits.set(limitKey, { source: input.source, until });
+        }
+      }
+      const cookies = response.status >= 200 && response.status < 300
+        ? (await guarded.context.cookies()).filter((cookie) =>
+            hostAllowed(cookie.domain.replace(/^\./, ''), manifest.domains),
+          )
+        : undefined;
+      let cookiesCommitted: BrowserNetworkResponse['cookiesCommitted'];
+      if (session && cookies) {
+        const completed = session;
+        completed.confirmationReady = documentContext && confirmationReady && final.target.origin === origin.origin;
+        const observed = cookieKey(cookies);
+        completed.cookies = observed;
+        cookiesCommitted = snapshot => {
+          if (completed.busy || this.sessions.get(input.source) !== completed || completed.cookies !== observed) return;
+          completed.cookies = cookieKey(snapshot);
+          completed.restoreCookies = completed.cookies !== observed;
+        };
+      }
+      succeeded = !!cookies;
       return {
         ...response,
         body: request.responseType === 'base64' ? response.body : Buffer.from(response.body, 'base64').toString('utf8'),
         cookies,
+        cookiesCommitted,
       };
     } catch (error) {
       throw signal.aborted ? toAbortError(signal) : operationError(error, guarded);
@@ -699,11 +806,18 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
       if (guarded) {
         if (onResponse) guarded.page.off('response', onResponse);
         this.contexts.delete(guarded);
-        if (session && succeeded && !signal.aborted) {
+        if (session && succeeded && !signal.aborted && !guarded.page.isClosed() &&
+            this.sessions.get(input.source) === session && this.sessions.size <= maxDocumentSessions) {
           session.busy = false;
+          // 成功归还时移到末尾。容量不足时先释放最久未用的空闲页。
+          this.sessions.delete(input.source);
+          this.sessions.set(input.source, session);
+          const returned = session;
           session.idle = setTimeout(() => {
-            void this.retire(input.source, session!).catch(() => {});
-          }, 60000);
+            if (!returned.busy && this.sessions.get(input.source) === returned) {
+              void this.retire(input.source, returned).catch(() => {});
+            }
+          }, idleSessionMs);
           session.idle.unref();
         } else if (session) {
           await this.retire(input.source, session);
@@ -715,6 +829,9 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
   }
 
   async dispose(source?: string) {
+    for (const [key, limit] of this.readLimits) {
+      if (source === undefined || limit.source === source) this.readLimits.delete(key);
+    }
     for (const [controller, owner] of this.pending) {
       if (source === undefined || owner === source) controller.abort();
     }
@@ -736,5 +853,6 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
           await context.close();
         }),
     );
+    if (source === undefined) await closeIdleSharedBrowsers();
   }
 }

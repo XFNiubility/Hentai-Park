@@ -1,0 +1,209 @@
+package com.hentaipark.hentai_park
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.park_ffi.*
+
+/** 只在打开菜单时构建作品快照，保留站点原文供收藏、相似作品匹配与屏蔽使用。 */
+@Composable
+internal fun BrowseWorkActions(
+    store: ProgressStore, prefs: ReaderPreferences, site: JSONObject, catalog: List<JSONObject>,
+    row: JSONObject, progress: WorkCardProgress, dismiss: () -> Unit, changed: () -> Unit,
+    openExisting: (String, String) -> Unit, open: (JSONObject) -> Unit,
+) {
+    val source = site.getString("key")
+    val id = row.getString("id")
+    val title = row.optString("title").ifBlank { row.optString("name").ifBlank { id } }
+    val preview = remember(site, row) {
+        JSONObject(row.toString()).apply {
+            if (optString("mediaKind").isBlank()) put("mediaKind", site.optString("type"))
+            if (optString("contentDomain").isBlank()) put("contentDomain", site.optString("category"))
+        }
+    }
+    WorkActions(store, prefs, source, id, title, remember(catalog) { catalog.associateBy { it.getString("key") } },
+        changed = { dismiss(); changed() }, dismiss = dismiss,
+        details = { dismiss(); open(row) },
+        openExisting = { key, work -> dismiss(); openExisting(key, work) },
+        preview = preview, position = progress.position(source, id),
+        canInteract = site.optJSONObject("capabilities")?.optBoolean("interaction") ?: site.optBoolean("interaction"))
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun WorkActions(store: ProgressStore, prefs: ReaderPreferences, source: String, id: String,
+    title: String, sites: Map<String,JSONObject>, changed: () -> Unit, dismiss: () -> Unit,
+    details: (() -> Unit)?, openExisting: (String,String) -> Unit, position: HistoryPosition? = null,
+    preview: JSONObject? = null, initialFavorite: Boolean? = null, canInteract: Boolean = sites[source]?.optBoolean("interaction")==true) {
+    val context=LocalContext.current
+    val undo = LocalWorkUndo.current
+    val reader=rememberSiteReader(prefs)
+    val scope=rememberCoroutineScope()
+    var page by remember(source,id) { mutableStateOf("menu") }
+    var confirmRemoval by remember(source, id) { mutableStateOf<HistoryPosition?>(null) }
+    var item by remember(source,id) { mutableStateOf<JSONObject?>(null) }
+    var favorite by remember(source,id) { mutableStateOf(initialFavorite ?: false) }
+    var authors by remember { mutableStateOf(emptyList<String>()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var reload by remember { mutableIntStateOf(0) }
+    LaunchedEffect(source,id,reload) {
+        try {
+            val saved=withContext(Dispatchers.IO) {
+                (initialFavorite ?: store.isFavorite(source,id)) to store.storedWork(source,id)
+            }
+            favorite=saved.first
+            val summary=saved.second?.let(::JSONObject) ?: JSONObject()
+            preview?.let { item -> for (key in item.keys()) if (!summary.has(key)) summary.put(key,item.get(key)) }
+            item=summary.put("id",id).put("title",title)
+            error=null
+        } catch(e:CancellationException){throw e} catch(_:Exception){error="加载失败"}
+    }
+    fun perform(failure:String="保存失败，请重试", action:suspend ()->Unit) {
+        if(busy)return
+        busy=true
+        scope.launch {
+            try {error=null;action()}
+            catch(e:CancellationException){throw e}
+            catch(_:Exception){error=failure}
+            finally {busy=false}
+        }
+    }
+    fun notifyUser(message:String) {
+        android.widget.Toast.makeText(context,prefs.tr(message),android.widget.Toast.LENGTH_SHORT).show()
+    }
+    val summary=item
+    if(page=="interaction") { SiteInteractionDialog(source,id,prefs,title,dismiss);return }
+    if(page=="categories" && summary!=null) {
+        FavoriteCategories(store,prefs,source,id,dismiss) { ids->
+            withContext(Dispatchers.IO){store.favoriteWithCategories(source,summary.toString(),ids)}
+            changed()
+        }
+        return
+    }
+    confirmRemoval?.let { snapshot ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) confirmRemoval = null },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+                    Text(prefs.tr("删除阅读记录"), Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text(prefs.tr("从继续阅读与历史中移除，章节的已读状态会保留。"))
+                    HistoryRemovalItem(snapshot, title, sites[snapshot.source]?.optString("name"))
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    perform {
+                        try {
+                            withContext(Dispatchers.IO) { store.removeHistoryPositions(listOf(snapshot)) }
+                        } catch (_: uniffi.park_ffi.StorageException.Conflict) {
+                            notifyUser("历史记录已变化，本次未删除。请核对后重试。")
+                        } finally {
+                            confirmRemoval = null
+                        }
+                        changed()
+                    }
+                }) { Text(prefs.tr("移除")) }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { confirmRemoval = null }) { Text(prefs.tr("取消")) }
+            }
+        )
+    }
+    AdaptiveSheet(
+        onDismiss = { if (!busy) dismiss() },
+        prefs = prefs,
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+                headlineContent = {
+                    RemoteText(
+                        title,
+                        prefs.autoTranslate && source !in setOf("local", "tavern-session"),
+                        prefs,
+                        MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                    )
+                },
+                supportingContent = { Text(summary?.optString("subtitle")?.ifBlank { id } ?: id) },
+            )
+            if (page == "authors") {
+                ParkSheetSection(prefs.tr("屏蔽作者"), showDivider = true)
+                for (author in authors) {
+                    ParkSheetAction(author, R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                        perform { undo.block(source, id, "blockedAuthors", author); changed() }
+                    }
+                }
+            } else if (summary != null) {
+                ParkSheetSection(prefs.tr("作品"), showDivider = true)
+                if (details != null) ParkSheetAction(prefs.tr("打开详情"), R.drawable.auto_stories, enabled = !busy, onClick = details)
+                WorkFavoriteAction(
+                    store, prefs, source, id, summary, favorite, sites.values.toList(), { changed() },
+                    { target -> openExisting(target.getString("source"), target.getString("id")) }, dismiss,
+                ) { enabled, toggle ->
+                    ParkSheetAction(
+                        prefs.tr(if (favorite) "取消应用内收藏" else "应用内收藏"),
+                        if (favorite) R.drawable.favorites_selected else R.drawable.nav_favorites,
+                        enabled = enabled && !busy,
+                        onClick = toggle,
+                    )
+                }
+                if (favorite) {
+                    ParkSheetAction(prefs.tr("设置分类"), R.drawable.category_action, enabled = !busy) {
+                        page = "categories"
+                    }
+                }
+                if (canInteract) {
+                    ParkSheetAction(prefs.tr("原站互动"), R.drawable.thumb_up_action, enabled = !busy) {
+                        page = "interaction"
+                    }
+                }
+
+                ParkSheetSection(prefs.tr("内容过滤"), showDivider = true)
+                if (position != null) {
+                    ParkSheetAction(prefs.tr("删除阅读记录"), R.drawable.delete_action, enabled = !busy, destructive = true) {
+                        confirmRemoval = position
+                    }
+                }
+                ParkSheetAction(prefs.tr("屏蔽作品"), R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                    perform { undo.block(source, id, "blockedWorks", title); changed() }
+                }
+                ParkSheetAction(prefs.tr("屏蔽作者"), R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                    perform("作者信息获取失败，请重试") {
+                        authors = summary.filterAuthors()
+                        val post = summary.optString("presentation") != "work" && summary.optJSONArray("media") != null
+                        if (authors.isEmpty() && !post) {
+                            val args = JSONArray().put(id).put(summary).toString()
+                            val raw = reader.read(context) { service, request ->
+                                service.browse(source, BrowseMethod.DETAIL, args, request)
+                            }
+                            val result = JSONObject(raw)
+                            require(result.optString("id", id) == id)
+                            authors = result.filterAuthors()
+                        }
+                        if (authors.isEmpty()) { notifyUser("本站未提供作者信息"); dismiss() } else page = "authors"
+                    }
+                }
+            } else if (error == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let {
+                if (summary == null) Failure(it, prefs::tr) { reload++ }
+                else Text(prefs.tr(it), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(ParkGap.s))
+        }
+    }
+}

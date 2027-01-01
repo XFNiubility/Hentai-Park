@@ -12,8 +12,8 @@ HentaiPark 的每个站点都是一个独立的 JavaScript 插件。应用在运
 
 ### 运行环境
 
-- 插件运行在应用内的无界面 WebView 中，有完整的现代 JS 与 `DOMParser`。原生层提供加解密、Cookie 和原生 HTTP；原生 HTTP 没有 CORS 限制，浏览器网络和媒体请求遵循下文各自的规则。
-- 每个插件第一次被使用时才启动自己的运行时，空闲约 5 分钟或同时运行超过 6 个时回收。manifest 按“脚本 SHA-256 + 运行时版本”缓存，应用启动时不执行插件。不要依赖“应用一启动插件就在运行”。
+- 插件运行在应用内独立的 JS 引擎中（Android、Apple 为核心内嵌的 QuickJS，Web 为服务端子进程中的 QuickJS，Windows 为无界面 WebView2），有完整的现代 JS 与 `DOMParser`。原生层提供加解密、Cookie 和原生 HTTP；原生 HTTP 没有 CORS 限制，浏览器网络和媒体请求遵循下文各自的规则。
+- 宿主按需启动或回收运行时。插件不能假定应用启动时已执行脚本，也不能依赖全局变量在多次调用之间保留。
 - 同一份运行时（[`assets/runtime/park_runtime.js`](../assets/runtime/park_runtime.js)）也能在 Node 中运行，开发时可以直接对真实站点做冒烟测试。Node 宿主只用于开发，不是不受信任脚本的安全沙箱。
 
 ### 最小插件
@@ -72,6 +72,7 @@ Park.register({
   name: '我的站点',
   version: '0.0.1',
   minAppVersion: '0.9.2',     // 最低本体版本，三段数字；与官方清单一致
+  maxAppVersion: '0.19.0',    // 可选的排他上限；本体版本必须小于此值
   type: 'comic',              // comic | video | voice | novel | tavern | game | article：决定内容行为
   category: 'doujin',         // doujin | anime | aiDrama | jav | adult | asmr | shortvideo | recording | live | gallery | illustration | novel | tavern | game | other
   color: '#E5355F',           // 品牌色：站点头像与站点页
@@ -105,7 +106,7 @@ Park.register({
 });
 ```
 
-`browseLayout` 可为 `list` 或 `grid`，作用于站内入口、分类筛选结果及站内搜索。未声明时小说使用文字列表，其他普通作品使用网格；资讯和社区帖子保留各自的文章流、帖子流，音声目录保留原始目录层级。主页和域页始终使用卡片，不读取此字段。无封面时按内容类型使用图标，不抓取详情首图冒充封面。
+`browseLayout` 可为 `list` 或 `grid`，作用于站内入口、分类筛选结果及站内搜索。未声明时小说使用文字列表，其他普通作品使用网格；资讯和社区帖子保留各自的文章流、帖子流，音声目录保留原始目录层级。主页和域页每站一行，横向浏览卡片，不读取此字段。缺少封面时，小说显示文字书封，音声显示紧凑信息卡，其他作品显示内容图标。不要抓取详情首图冒充封面。
 
 能力（`capabilities`）由运行时根据实现了哪些方法自动导出，插件不手写。
 
@@ -115,9 +116,11 @@ Park.register({
 
 `reverseSearchCategory` 声明反搜用途，与作品 `category` 独立，可选 `general`（通用）、`gallery`（本子）、`anime`（里番）、`jav`（JAV），未声明时归入通用。脚本与官方清单使用相同值。服务选择区按此顺序纵向分组，直接显示各组，不折叠；同组保留站点排序，允许跨组多选。
 
-输入为 `{base64, mimeType: 'image/png'}`，由应用在内存中解码、缩放、可选裁剪并重新编码，大小不超过 1,800,000 字节，不含原文件名或本机路径。用户点击搜索才上传到所选服务，换图、切换服务、取消与销毁会取消请求并丢弃旧结果。图片和查询响应不持久化、不进入诊断日志。
+输入为 `{base64, mimeType: 'image/png'}`，由应用在内存中解码、缩放、可选裁剪并重新编码，大小不超过 1,800,000 字节，不含原文件名或本机路径。用户点击搜索才上传到所选服务，换图、切换服务、取消与销毁会取消请求并丢弃旧结果。插件不得持久化图片或查询响应，也不得将其写入诊断日志。应用内的本机反搜历史按[数据保留规则](DEVELOPMENT.md#播放缓存与反搜历史)处理。
 
-返回最多 1000 条出处候选。应用首次最多解析和显示前 20 条；更多候选可按需提供 `{matches, continuation}`，其中 `matches` 是首批候选，`continuation` 仅保存在当前查询内存中。实现 `reverseSearchMore(continuation)` 后，用户点击“查看全部结果”才解析和返回完整候选。普通列表响应也会先显示前 20 条，展开时才转换剩余候选。上限是传输保护，不按分数筛选或静默截断；未知结构、无效字段及超限必须报错。
+返回最多 1000 条出处候选。应用首次最多解析和显示前 20 条；更多候选可按需提供 `{matches, continuation}`，其中 `matches` 是首批候选，`continuation` 仅保存在当前查询内存中。实现 `reverseSearchMore(continuation)` 后，用户主动展开时才解析其余候选。普通列表响应也会先显示前 20 条，展开时才转换剩余候选。上限是传输保护，不按分数筛选或静默截断；未知结构、无效字段及超限必须报错。
+
+Android 和 Windows 可传第二个参数 `{batchSize: 20}`。插件可按请求成本减少每批数量，按原顺序返回累计的 `{matches, continuation}`，保留已有候选的地址与关键词，更新续载数据。最后一批或未传第二个参数时返回完整数组。服务提供的候选跳转链接可标记 `indirect: true`，按原链接显示，最终出处未经确认。
 
 ```js
 [{ title: '作品名称', keyword: '用于继续搜索的作品名或番号',
@@ -155,7 +158,7 @@ return { browser: {
 } };
 ```
 
-应用打开可见浏览器，在初始页面加载完成后创建 multipart 表单，将同一份 PNG 上传到 `uploadUrl`。上传与结果加载保留同一浏览器会话；需要人机验证时由用户在页面内完成。`url`、`uploadUrl`、所有导航与最终页必须为源 `domains` 内无凭据的 HTTPS 地址、使用 443 端口，不授予其他域名权限。插件仅声明条件，不能提供浏览器脚本。
+应用在站点专用浏览器会话中加载初始页面，再创建 multipart 表单，将同一份 PNG 上传到 `uploadUrl`。上传与结果加载保留同一浏览器会话。验证结果通过应用的反搜页面反馈。`url`、`uploadUrl`、所有导航与最终页必须为源 `domains` 内无凭据的 HTTPS 地址、使用 443 端口，不授予其他域名权限。插件仅声明条件，不能提供浏览器脚本。
 
 结果页必须满足 `resultPath` 精确匹配且 `resultQuery` 参数非空，应用在现有会话参数上合并 `resultParams`，等待结果链接或明确无结果文案稳定后返回。`resultParams` 最多 8 项、值最多 256 字符；选择器最长 1024 字符，`emptyText` 最长 256 字符。浏览器返回最多 4 MiB 的 `{url, html}`，由同一插件的 `reverseSearchResult(page)` 解析为上述候选列表；它不会自动导出新能力。解析异常必须报错，不能当作无结果。上传和结果网页在后台处理，所有服务的进度、错误和候选结果统一显示在应用自建的反搜界面；站点验证在后台尝试完成，未完成时在应用内提示重试，不显示原站验证区域。临时网页禁用缓存；Cookie 使用本站分区，清理会话时关闭浏览器，图片与 HTML 不进入应用持久存储或日志。取消、返回及旧结果丢弃规则同普通反搜。
 
@@ -193,7 +196,13 @@ return { browser: {
 
 支持匿名访问、但推荐需要登录的源声明 `anonymousDefaultFeed: 'ranking'`，值必须指向 `feeds` 中真实可匿名访问的入口，优先排行榜。主页和站点页在未登录时使用该入口；已登录时使用 `defaultFeed`，用户显式选择的标签保持原选择。不要把空列表或网络失败一概当作匿名状态。
 
+首次加载 `feed(key, req)` 时，支持分批显示的宿主可提供 `req.onFirstBatch`。插件可调用一次 `req.onFirstBatch?.(items)`，提前显示通过筛选、顺序与最终列表开头一致的作品。仍须返回包含这些作品的完整页面。只有最终结果决定分页和缓存，后续批次失败时照常抛出错误。
+
 ### 选项定义
+
+站点设置中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由客户端保留。插件无需声明这些字段，也不能通过 `this.config` 读取它们。
+
+Android 浏览器请求会应用支持的站点自定义请求头，并拒绝自动重定向，避免将请求头带到其他来源。浏览器禁止脚本设置的请求头会产生配置错误。站点窗口只在首次导航附加这些请求头，带自定义头的跨主机重定向会被阻止。
 
 `feeds[].options`、`searchFilters`、`settings` 使用同一种格式：
 
@@ -234,6 +243,8 @@ searchCommonFilters: { pages: { range: ['min', 'max'] } },
 
 `filterOptions(request)` 返回候选数组。请求含 `scope: 'feed' | 'search'`、`filter`、`values`；浏览另传 `feed`，搜索可传 `keyword`。`values` 只包含声明的直接上级，不传账号、设置或其他筛选项。上级未选择或为空时不加载子项。
 
+频道可用 `feeds[].directory` 声明已有分类目录。例如 `{option: "category", mode: "page"}` 中的 `option` 必须引用同一频道的 `select` 或 `multi` 字段。`page` 先打开目录，选择后再加载作品。`shortcut` 在正常作品列表旁提供目录入口。依赖、候选和原始值沿用 `options` 与 `filterOptions`。不改变搜索、榜单或权限。未声明时和旧客户端继续使用原筛选。
+
 搜索候选依赖关键词时声明 `keywordDependent: true`；关键词变化会重置该项及其后代，其他筛选保持选择。`values` 的上级值只能是字符串、数值或布尔值，不能是多选数组。远端候选名称不作为固定界面文案翻译，可使用应用的内容与标签翻译功能。
 
 候选最多 500 项，每项为 `{value, label, color?}`；value 为唯一字符串或有限数字，label 为非空、无控制字符且不超过 256 字符的原站名称，color 为六位十六进制颜色。大型目录应分组后级联加载，不静默截断。原站候选名称不自动翻译。
@@ -254,25 +265,25 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### 网络
 
 - `network.mode: 'auto'`（默认）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且无请求体的请求遇到 Cloudflare、HTTP 403、429 或可恢复的连接错误时，自动重试一次浏览器请求。DNS、TLS、超时、响应流和普通 5xx 不触发浏览器回退，避免把不可恢复的故障放大为额外等待。目标必须属于源声明的域名，浏览器回退仍受同源和重定向限制。
-- `network.mode: 'native'`: 强制使用原生 HTTP、持久化 Cookie 和用户代理。检测到 Cloudflare 时返回 `CLOUDFLARE`，应用内提供重试；错误带有站内验证地址时，可通过“去确认”打开页面。
+- `network.mode: 'native'`: 强制使用原生 HTTP 和持久化 Cookie。原生端优先使用应用内手动代理，留空时按目标地址跟随系统代理及绕过规则，Web 端使用服务端部署配置。检测到 Cloudflare 时返回 `CLOUDFLARE`，应用内提供重试；错误带有站内验证地址时，可通过“去确认”打开页面。
 
   文档可在声明范围内进行同协议、同端口导航。未显式传入请求 `origin` 时，共享运行时使用目标站点 URL 的 origin。响应 `url` 保留最终地址。
 
   自动回退不用于 `followRedirects: false`、`connectAddress` 或未分类的网络错误。浏览器对无请求体的 GET / HEAD，以及显式声明 `readOnly: true` 的文本 POST 查询最多尝试三次，验证通过后至多额外重发一次；仅恢复连接故障或 HTTP 408、500、502、503、504；429 和超时不重复请求。一次逻辑请求最多主动导航验证一次，外层重试不重置次数。浏览器启动、请求、文档读取和释放均有等待上限。带自定义 API 请求头的读取通过真实 `fetch()` 执行，不用普通导航结果替代；复用 HTML 文档时保留其错误状态，`responseType: 'base64'` 返回原始字节的 base64。
 
+  同源公开 HTML 页面可标注 `document: true`。Windows 在 `auto` 或 `browser` 模式下可用隔离的无脚本文档读取 HTTPS 443 文本 GET。请求不能带自定义头、请求体或指定连接地址，且需允许重定向。其他宿主沿用原策略。该选项不授予额外域名或验证后重读权限。
+
 - `network.vpnHint: true`：在中国大陆可能需要 VPN 或代理的站点声明它，等待超过 8 秒和失败时提示“可能需要 VPN 或代理”。不要把所有错误都归因于 VPN。
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: 站点年龄门声明。`selector` 匹配年龄弹窗，`auto.clickSelector` 匹配弹窗内唯一的确认按钮，`readySelector` 匹配可访问内容，`requiredCookies` 列出确认后必须存在的 Cookie 名。只有用户已在应用入口确认成年，隐藏浏览器才会模拟点击；随后检查弹窗消失、内容出现、Cookie 写入及导航稳定。规则不完整、不匹配或未自动完成时可重试；错误提供站内验证地址时可选择“去确认”，在页面中手动处理后点击完成。确认页仍受源域名及 Cookie 分区限制，操作提示不会自动重放原操作。仅声明年龄确认，不可用于登录、付费或回复等操作。
-
-`auto.birthDate` 可声明 `{dateSelector}` 或 `{yearSelector, monthSelector, daySelector}`。仅当本机已确认成年、日期字段和按钮唯一且位于同一个同源年龄表单、没有其他可提交输入时，框架填写固定日期 1999-12-31 并提交；不匹配时不操作，不读取真实生日。
-
-可选 `auto.checkSelector` 只勾选年龄门内唯一的复选框。需要问答的年龄门可声明 `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`；仅当应用已确认成年、题目和完整答案逐项精确匹配、整组题目属于同一表单且提交按钮唯一时自动提交，未知或歧义题目不猜测、不提交。不填写登录或其他表单。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android 和 Windows 根据声明的确认层、正文和必要 Cookie 判断就绪。用户确认成年后，框架可在隔离页面内执行声明的同源确认动作，仍需交互时提供原站页面。文档和地址稳定至少 500 毫秒后，仅允许原始只读请求恢复一次。跨源跳转、会话失效或取消均不授权重读。
 - 网络异常附带安全的 `diagnostics` 字段 `host`、`transport`、`reason`，区分 TLS 证书、握手、DNS、连接和超时。框架在调用失败时自动记录站点、方法名、错误代码、HTTP 状态和这些字段；错误消息只有在属于插件 `i18n` 或应用文案键时才以模板形式记录，占位符的值不进日志。`reason: 'TLS_HANDSHAKE_TERMINATED'` 仅表示原生 `HandshakeException.message` 恰好是 `Connection terminated during handshake`（握手完成前连接中断，不是证书校验失败）；原生无请求体的 GET / HEAD，以及源显式声明 `readOnly: true` 的文本 POST 查询，在临时连接故障、连接/响应超时、握手中断或 HTTP 502/503/504 时最多重试两次，等待 300/600 毫秒；证书错误、认证失败、取消和普通写操作不重试。`readOnly` 只能用于已确认无副作用的查询，不能用于登录、评分、回复、上传或下载计数接口；它不改变浏览器回退及重定向限制。
 
 ### 图片
 
 - 封面与图片地址只要求是公网 HTTPS（拒绝 IP、端口、用户信息、localhost 与 `.local`）。CDN 会更换主机，插件不要按图片主机名过滤封面，也不要因为封面缺失或无效丢弃作品，返回 `cover: ''` 即可；作品 ID 与详情链接仍按站点 `domains` 严格校验。为兼容旧版应用，可用 `Park.url.parse(url.href, base, [url.hostname])` 校验任意公网 HTTPS 地址（先用 `new URL()` 规范化，保留空格等需编码的字符）。
 - `imageNetwork: { mode: 'browser', origin, domains }`：图片域（含子域）独立于站点 Cookie 权限，`origin` 可属于站点域或图片域。使用 HTTPS 443 和允许的请求头，当 origin 属于站点声明域时，同源图片复用浏览器站点会话，跨域请求不携带凭据；外部图片域和视频请求始终省略凭据，允许授权图片域之间的重定向。保留单图 20 MiB 上限、解密、格式检查、解码和站点分区缓存；未声明时使用原生图片传输。 浏览器重定向的平台限制见“媒体权限”。声明后应用仍先尝试原生请求，失败（含返回非图片内容）再走浏览器，并在本次运行内按站点与主机记住可用方式；不在 `domains` 内的图片主机直接使用原生请求，因此浏览器来源页或图片主机变化不会让全部封面失效。
-- **加密图片**：声明 `imageDecrypt`，框架在格式检查和缓存之前解密，解密策略参与缓存身份，失败结果不缓存。当前支持 AES-CBC 与严格 PKCS#7 填充，`key`、`iv` 按 UTF-8 编码；框架按内容格式区分明文图片与密文，不声明图片 CDN 名单。
+- **加密图片**：声明 `imageDecrypt`，框架在格式检查和缓存之前解密，解密策略参与缓存身份，失败结果不缓存。以下五种方式可用。前三种为固定 UTF-8 `key`/`iv` 的 AES-CBC（严格 PKCS#7 填充）、循环 XOR（`type: 'xor'`，UTF-8 `key` 1–256 字节；省略 `bytes` 时对 Base64 文本整段循环异或，出现 `bytes` 时对原始二进制前 N 字节循环异或），以及 `base:<key>:<mime>:<urlsafe-base64-ct>` 文本信封（`type: 'base-envelope'`，以 `SHA-256(<key>)` 作 AES-256-ECB/PKCS#7 密钥，明文按内容格式嗅探）。`bytes` 出现时（包括 `null`）必须是 1–20971520 的整数，非整数、非数字类型或越界视为无效配置。框架按内容格式区分明文图片与密文，不声明图片 CDN 名单。
+- `aes-cbc-file` — 取 URL 路径末段第一个点之前的 UTF-8 文本，计算 MD5，直接用 16 字节摘要作为 AES-128-CBC 的密钥和 IV。
+- `aes-ecb` — 固定 UTF-8 密钥为 16、24 或 32 字节。两种模式的填充默认为 `padding: "pkcs7"`。 设置 `padding: "none"` 时，密文长度必须是 16 字节的整数倍。
 
 ```js
 imageDecrypt: {
@@ -280,6 +291,12 @@ imageDecrypt: {
   key: '0123456789abcdef', // UTF-8 字节长度 16、24 或 32
   iv: '0123456789abcdef',  // UTF-8 字节长度 16
 },
+// 或
+imageDecrypt: { type: 'xor', key: 'site-key' },
+// 或（原始二进制仅异或前 N 字节）
+imageDecrypt: { type: 'xor', key: 'site-key', bytes: 100 },
+// 或
+imageDecrypt: { type: 'base-envelope' },
 ```
 
 明文图片直接验证与解码；非图片内容按声明解密，结果仍必须通过图片格式检查。CDN 更换主机不需要调整解密配置。
@@ -297,8 +314,9 @@ media: { mode: 'native', origin: 'https://example.com', domains: ['media.example
 ```
 
 - `media.mode` 为 `'native'` 或 `'browser'`。`media.origin` 必须属于插件声明的站点，使用 HTTPS 默认端口 443，不含用户凭据、查询或片段。
+- 浏览器模式下，`videos()` 返回的 `headers.Origin` 可指定本次 HLS 播放的启动来源。它必须是 `domains` 内的纯 HTTPS 来源，省略时使用 `media.origin`。
 - 所有实现 `videos()` 的插件都必须声明 `media`。播放媒体使用 `scope: session`，不声明固定 CDN `domains`；框架按本次接口返回的确切 URL、清单及逐跳重定向授权公网 HTTPS 资源。播放格式通过 `format` 声明，不要求地址包含文件扩展名。浏览器媒体同样支持会话授权，文档导航仍与媒体资源分离；不支持逐跳拦截的平台不会隐式跟随浏览器重定向。
-- MP4 必须声明 `media.mode: 'native'`。播放器通过独立的本地流式会话访问远端文件，使用应用内代理并支持 `GET`、`HEAD` 和单段 `Range`；已下载的区间保存在本次播放会话的临时文件中（单会话上限 1 GiB），往回拖动直接读取，关闭播放即删除。每次重定向须经过当前会话授权，关闭播放会话会终止上游请求。HLS 点播分段同样在会话内落盘缓存。`media.mode: 'browser'` 用于 HLS。
+- MP4 必须声明 `media.mode: 'native'`。播放器通过独立的本地流式会话访问远端文件，原生端优先使用应用内手动代理，留空时按目标地址跟随系统代理及绕过规则，Web 端使用服务端部署配置，支持 `GET`、`HEAD` 和单段 `Range`；已下载的区间保存在本次播放会话的临时文件中（单会话上限 1 GiB），往回拖动直接读取，关闭播放即删除。每次重定向须经过当前会话授权，关闭播放会话会终止上游请求。HLS 点播分段同样在会话内落盘缓存。`media.mode: 'browser'` 用于 HLS。
 - `'native'`：使用独立、无凭据的客户端，不读写站点 Cookie、Authorization 或代理认证，每次重定向前先校验目标。只允许 `Referer`、`Origin`、`Accept`、`Accept-Language`；前两者须属于声明的站点域（含语言子域），`Origin` 只能包含来源 origin。
 - `media.referrerDomains` 可选，仅限原生视频媒体，最多 16 个有效公网域名（含子域）。它仅为 `Referer` 增加允许的来源，作为上述站点域限制的明确例外；不扩大 `Origin`、媒体地址、文档导航或 Cookie 权限，不允许用于 `imageNetwork` 或浏览器媒体。
 - 原生会话媒体可通过 `media.requestHeaders` 声明专用请求头，例如 `{'x-cdn-auth': {scope: 'playback-origin'}}`。最多 8 个小写 `x-` 请求头；值由当次 `videos().headers` 提供，每值最多 4096 字符且不得包含换行。请求头绑定本次媒体 URL 的 origin，仅发送给当前会话已授权的同源资源，不按文件后缀过滤，也不维护 CDN 名单；跨源跳转不携带专用凭据。
@@ -306,7 +324,7 @@ media: { mode: 'native', origin: 'https://example.com', domains: ['media.example
 
 ### 隔离与安全
 
-- 每个插件运行在**独立的** JS 环境（各自一个无界面 WebView）中，彼此看不到全局对象；原生桥只认调用来自哪个环境，插件无法冒充其他插件。
+- 每个插件运行在**独立的** JS 环境（Android、Apple、Web 各自一个 QuickJS 引擎，Windows 各自一个无界面 WebView2）中，彼此看不到全局对象；原生桥只认调用来自哪个环境，插件无法冒充其他插件。
 - 每个插件有**独立的 Cookie 罐**：请求只会带上、也只会保存到自己的 Cookie。
 - Secure Cookie 不随 HTTP 请求发送。验证页打开与浏览器 Cookie 导入都按已安装插件的 `domains` 校验，导入保留可获取的安全属性与有效期。清除站点 Cookie 或卸载时，同时关闭对应浏览器会话并清理该站点的浏览器 Cookie；浏览器的站点 Cookie 由系统共享，因此声明同一站点的插件会受该站点清理的影响。
 - `domains` 声明插件所属站点（可注册域名，自动包含子域）。只有这些站点的 Cookie 会同步到内置浏览器（Cloudflare 验证与网页登录共用），浏览器模式的 `network.origin` 也必须属于它们。省略时从 `homepage`、`network.origin`、`account.cookieUrl/loginUrl` 推导。
@@ -391,6 +409,10 @@ async resolveGameResource(workId, resourceId, channelId) {}
 
 ### 原站互动：`interaction`
 
+- `favorites({folder?, page, cursor?}) → {items, hasNext, cursor?}` 按账号分页读取。省略夹 ID 时读取全部收藏。
+- `favoriteFolders() → [{id, name}]` 返回夹名和字符串 ID。
+- `favoriteTarget: true` · `interaction(workId, {type: 'favorite', value: true, folder})` 与互动方法一起声明后，可指定分类写入。服务端确认后，收藏状态必须返回相同的 `folder`。
+
 声明方法后运行时导出 `capabilities.interaction: true`。`interaction(workId, {})` 只读当前登录账号的全部可用状态；用户选择具体项后调用 `interaction(workId, {type, value})` 写入。读写均返回非空数组 `[{type: 'like'|'favorite'|'rating', value, canUnset?}]`，同一类型不能重复，不能返回站点不支持的项。`like` 为原站点赞，`favorite` 为原站收藏或书签（X 书签即此类型），值为布尔值。原站单向点赞设置 `canUnset: false`，已点赞时隐藏取消操作。评分为 0.5 到 5 的半星值，无法可靠读取个人评分时返回 `null`，不能用站点平均分冒充个人评分。写入只修改指定类型，必须验证服务端结果，不能将请求发出当作成功。未登录或登录失效返回 `LOGIN_REQUIRED`；Cookie、CSRF 与原站接口规则在插件内处理，框架不保存凭证副本。应用内收藏独立保存在本地书库；原站是否利用互动数据改善推荐由原站决定。没有原站互动的匿名站点不实现此方法。
 
 ### 关联作品与分享链接
@@ -415,6 +437,7 @@ async resolveGameResource(workId, resourceId, channelId) {}
 
 - `authors` 为原站提供的作者名称数组，`uploader` 为上传者标识，用于源内作者屏蔽。列表应尽量提供这些字段；不得从标题或含义不明的副标题猜测作者。列表缺失时，长按屏蔽作者会尝试从详情补充。
 - 详情的 `authorSearch` 可提供 `{keyword, filters?}` 或 `{url}`：后者必须为原站明确的作者主页，经过 `resolveContentLink` 识别；支持作品列表时由 `searchLink` 分页浏览，否则保留原网页入口。多个作者不得共用一个无关作者的主页地址。
+- 对于完整、可分页的作者视频列表，`resolveContentLink` 可在 `type: "search"` 结果中附加 `authorPlaylist: true`。插件须支持 `videos`，并让 `searchLink` 按原站顺序返回同一作者的全部分页。Android 可将结果保存为本地播放列表。
 
 - 小说列表统一提供 `id`、`title`、`cover: ''`、`mediaKind: 'novel'`、`language`、`authors: []`、`subtitle`（简介或摘要）、`category`、`tags: []`、`uploaded`（原站日期）。缺失文本用空字符串，缺失集合用空数组；不补造作者、日期、分类或简介，不为列表逐项请求详情。插件负责把原站明确标注的作者、分类从标题中分离，保留作品名和原始 ID；论坛回帖标记、字节数、导航链接与占位简介不作为作品内容。共用小说行按标题、作者、简介、日期及分类标签展示真实信息。
 
@@ -434,7 +457,7 @@ WorkItem 的全部字段，再加：
 ```js
 {
   url, authors: [], description, uploader?, size?, comments?, commentsAvailable?,
-  tags: [{ namespace: 'artist', label: '作者', tags: [{ name, keyword, filters?, count? }] }],
+  tags: [{ namespace: 'artist', label: '作者', tags: [{ name, keyword, filters?, count?, searchTerm? }] }],
   chapters: [{ id, title }] | null,   // null 表示单章
   singleChapterId?,                   // 单章作品需要的章节 ID
   thumbnails?: [url | { url, width, height, offsetX, offsetY }],   // 支持雪碧图
@@ -442,6 +465,8 @@ WorkItem 的全部字段，再加：
   series?: [WorkItem], variants?: [WorkItem],
 }
 ```
+
+仅为已验证支持交集的标签返回完整查询项 `searchTerm`，含原站命名空间和引号。同一详情的这些标签须共用相同的 `filters`。客户端按选择顺序去重并用空格连接，可用详情字段 `tagSearchMaxTerms`、`tagSearchMaxLength` 限制数量与长度。候选返回 `appendable: true` 时可填入完整 `keyword` 和一个空格后继续输入。
 
 - `variants` 只包含原站提供的同源、同作品实际版本链接，各版本必须保留独立 `id`；不得猜测 URL。跨站版本通过 `workCode` 查找，各自保留收藏、进度与下载。
 
@@ -474,9 +499,9 @@ WorkItem 的全部字段，再加：
 - 首选源无法打开时，应用依次尝试其余返回的源。同名同清晰度（`label` 与 `quality` 相同）的多个 HLS 地址视为同一线路的镜像（如原站给出的备用 CDN），按顺序取第一个可解析的，清晰度列表中只显示一次；单个线路不可达不会让整个 `videos()` 失败。
 - HLS 主清单（`#EXT-X-STREAM-INF`）先由应用展开成各路分段清单，按 `RESOLUTION` 得到真实清晰度。返回主清单时 `quality` 表示期望清晰度：默认选不高于它的最高实际清晰度，没有符合项时选最高档。每路可以是音视频复用的 MPEG-TS 或 fMP4，也可以通过 `#EXT-X-MEDIA:TYPE=AUDIO` 引用独立音轨：应用为每个清晰度选出该分组的默认音轨（`DEFAULT=YES` 优先，其次 `AUTOSELECT=YES`，否则第一条；默认音轨没有 `URI` 时视为已混入视频），播放时在本地生成只含所选视频与该音轨的主清单，音轨清单、初始化段与分段和视频一样经会话授权与本地注册表读取。字幕（`SUBTITLES`、`CLOSED-CAPTIONS`）、`#EXT-X-SESSION-DATA` 与 `#EXT-X-I-FRAME-STREAM-INF` 预览轨道被忽略，从不请求；带 `URI` 的独立 `VIDEO` 分组、其他带地址的主清单标签和未通过静态域名或会话授权的地址一律拒绝。独立音轨的清晰度目前只能在线播放，离线下载与直播录制会提示暂不支持。单路清单无法确定分辨率时提供 `label: '原画'`，不要把期望画质当成真实分辨率。 主清单省略 `RESOLUTION` 时必须提供有效 `BANDWIDTH`，应用保留各码率并显示 kbps，默认选择最高码率，不把码率当作分辨率。
 - `type: 'video', category: 'live'` 表示公开直播，归入三次元，主页和域页仅展示图片卡片。实现 `videos()` 返回当前公开房间的 HLS 地址；私密、收费或下线房间不得返回伪造可播结果。应用为直播启用滚动清单播放，不恢复或保存点播进度，也不提供下载。录制由用户显式开始，只保存初始直播窗口之后的新分片，用户停止或应用退出后结束，重启不续录。录制复用独立媒体会话与后台任务，逐段验证、解密并保存本地完整清单；断线重新解析媒体，编码边界与长录制可分卷，失败保留已提交内容。支持音视频复用的 MPEG-TS 和带单个 MAP 初始化段的 fMP4，fMP4 录制保留初始化段，窗口间初始化段变化时分卷；不支持低延迟 PART、BYTERANGE 或 GAP。
-- 点播要求带 `#EXT-X-ENDLIST` 的完整、连续 MPEG-TS 或 fMP4 清单；fMP4 只支持媒体分片之前的单个 `#EXT-X-MAP` 初始化段，不支持单个清单内初始化段切换或范围读取。初始化段与媒体分片都经过地址授权、内容校验及本地重写，离线播放与导出必须保留初始化段。直播允许滚动清单及 discontinuity，每次刷新独立注册并保留当前及上一窗口的初始化段与分片。两者支持 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，密钥恰好 16 字节，媒体 IV 显式提供或由序号推导；加密初始化段必须显式提供 IV。密钥仅留在会话内存。不支持 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP；点播另不支持 discontinuity。非标准的 `#EXT-X-TOKEN` 会被移除。
+- 点播要求带 `#EXT-X-ENDLIST` 的完整 MPEG-TS 或 fMP4 清单；fMP4 只支持媒体分片之前的单个 `#EXT-X-MAP` 初始化段，不支持单个清单内初始化段切换或范围读取。初始化段与媒体分片都经过地址授权、内容校验及本地重写，离线播放与导出必须保留初始化段。点播与直播均允许 `#EXT-X-DISCONTINUITY`：原生端按 epoch 为每个 discontinuity 分段重建转封装上下文和初始化段，直播每次刷新独立注册并保留当前及上一窗口的初始化段与分片。两者支持 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，密钥恰好 16 字节，媒体 IV 显式提供或由序号推导；加密初始化段必须显式提供 IV。密钥仅留在会话内存。不支持 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP。非标准的 `#EXT-X-TOKEN` 会被移除。
 - HLS 清单和 MPEG-TS 分段支持 PNG `roUd` 封装（原始或 zlib 压缩）；框架先解包再解析、校验或解密，解包后仍遵守清单 2 MiB、分段 32 MiB 的限制。插件继续返回 `format: 'hls'`，无需额外权限。
-- 播放时使用只绑定 `127.0.0.1` 的随机端口和随机令牌，通过有限 URL 注册表按需读取已验证的分段，关闭会话即取消请求。HLS 离线下载目前只支持 Android：逐段验证并保存 SHA-256，可恢复、可取消，MPEG-TS 最后由 Media3 封装为 MP4，fMP4 按顺序保存初始化段与媒体分片，完整成品才进入离线库。
+- 播放时使用只绑定 `127.0.0.1` 的随机端口和随机令牌，通过有限 URL 注册表按需读取已验证的分段，关闭会话即取消请求。原生离线下载逐段验证并保存 SHA-256，可恢复、可取消：单路 MPEG-TS 封装为带 `sidx` 分片索引的 fMP4 以支持随机定位，若 `#EXT-X-DISCONTINUITY` 前后初始化参数不兼容则改为保存已解密的本地 `.m3u8` 清单与分片；fMP4 按顺序保存初始化段与媒体分片，完整成品才进入离线库。
 
 ### 应用内网页视频：`webVideo`
 
@@ -499,6 +524,8 @@ return {
 
 ### 小说：`textChapter`
 
+Web、macOS、Linux 和 Windows 混合站点可在同一插件中保留原有类型，通过作品的 `mediaKind: 'novel'` 和 `textChapter` 提供小说。不同媒体的作品 ID 必须互不冲突。`characterCount` 是可选的非负整数字符数。作品可用 `interactionAvailable: false` 和 `relatedAvailable: false` 分别关闭原站互动和远程推荐，保留静态关联分组。栏目或搜索筛选值可用 `albumAvailable: false` 关闭相册。省略这些开关时沿用站点能力。 Pixiv 仅在宿主声明 `Park.__native.mixedNovel === true` 时开放小说栏目、搜索筛选、链接和正文。
+
 小说插件声明 `type: 'novel', category: 'novel'`，实现 `textChapter` 后运行时导出 `capabilities.textChapter: true`。列表和详情填写 `mediaKind: 'novel'` 和 `language: 'zh'` 或 `'en'`。没有真实封面时返回 `cover: ''`，应用显示文字封面，不请求虚构图片。
 
 ```js
@@ -516,6 +543,8 @@ async textChapter(id, chapterId) {
 ### 在线游戏: `onlineGame`
 
 在线游戏插件声明 `type: 'game', category: 'onlineGame'`，作品填写 `mediaKind: 'game'`。`onlineGame(workId)` 在用户开始游玩时返回 `{kind: 'html', url, storageId?, navigationDomains?}`；Flash 返回 `{kind: 'flash', url, player, storageId?}`，其中 `url` 为 SWF，`player` 为同主机 Ruffle 脚本。地址必须是无凭据的 HTTPS，使用 443 端口。`storageId` 是站点内稳定的作品标识，省略时使用 workId；不得包含凭据。
+
+Web 可通过可选的 `resourceDomains` 声明最多 32 个游戏子资源域名。该列表仅授权加载资源，主页面和 iframe 继续使用既有的导航权限。
 
 
 ### 游戏：`gameResources` / `resolveGameResource`
@@ -753,8 +782,8 @@ async ranking(board, { page = 1, offset = 0, cursor, options = {} }) {
 
 ### 版本与更新规则
 
-- 插件必须声明 `minAppVersion`（如 `0.9.1`），表示最低本体版本；官方清单与脚本声明必须一致。当前协议为 `apiVersion: 2`。官方更新与手动 URL 安装均在替换旧插件前校验，不满足要求时保留旧插件。发布器不允许缺失、格式错误或不一致的声明。
-- 自动提示分别显示可直接更新的插件数量，以及按最低本体版本分组的受限插件数量。只有兼容的插件参与安装。
+- 插件必须声明 `minAppVersion`（如 `0.9.1`），也可声明排他的 `maxAppVersion`。本体版本必须满足 `minAppVersion <= appVersion < maxAppVersion`，上限缺失表示没有上限。官方清单与脚本声明必须一致。当前协议为 `apiVersion: 2`。官方更新与手动 URL 安装均在替换旧插件前校验，不满足要求时保留旧插件。发布器不允许缺失、格式错误或 `maxAppVersion <= minAppVersion` 的声明。
+- 自动提示分别显示可直接更新的插件数量，以及按版本范围受限的插件数量。只有兼容的插件参与安装，已安装但超出范围的插件保留数据并暂停运行。
 - 本体与插件更新均可选择“不再提醒”，只忽略当前提示中的版本，重启后保留；后续新版本重新提示，手动检查不受影响。
 
 - 版本必须是三段、点分隔、无前导零的非负整数（如 `0.0.1`），逐段按数字比较；不接受缺段、多段或预发布后缀。
@@ -786,7 +815,7 @@ node tools/build_subscription_sources.mjs
 
 实现 `comments` 后，运行时自动导出 `capabilities.comments`；`resolveContentLink` 和 `searchLink` 分别导出同名能力。只声明已验证的读取能力。评论接口不包含发表、回复提交、点赞或举报操作。
 
-官方评论实现包括 Reddit、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、哔咔（PicACG）、SpankBang、X / Twitter 和 Telegram；具体可读范围仍由原站权限决定。X / Twitter 和 Telegram 需要登录，Telegram 仅支持开放讨论的帖子；无法直接显示的附件保留准确的原评论链接。
+官方评论实现包括 Reddit、每日大赛、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、哔咔（PicACG）、SpankBang、X / Twitter 和 Telegram；具体可读范围仍由原站权限决定。X / Twitter 和 Telegram 需要登录，Telegram 仅支持开放讨论的帖子；无法直接显示的附件保留准确的原评论链接。
 
 ```js
 // WorkItem / WorkDetail / SubscriptionPost: { ..., commentsAvailable?: boolean }
@@ -801,6 +830,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+仅当宿主（Web、macOS、Linux、Windows）提供 `Park.__native.authorSearch === true` 时，Pixiv 才注册 `searchAuthors` 和 `searchLink` 并扩展作者链接。用 `{keyword, page}` 查询候选，或用 `{url}` 读取单个作者及分类。作者独立于作品，按站内 ID 区分，头像使用会话授权。
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - `WorkItem`、`WorkDetail` 和 `SubscriptionPost` 的顶层字段 `commentsAvailable?: boolean` 表示该作品是否开放评论。严格布尔值 `false` 隐藏评论入口；`true` 仍要求源支持 `capabilities.comments`；缺省或非布尔值表示未知，按源能力显示。评论数为 0 不代表关闭评论。读取时若发现原帖已关闭评论，抛出 `UNSUPPORTED`，不能用空列表掩盖。
 - `workId` 使用该源的作品身份；`context` 携带原页面、分集或榜单上下文。分集评论必须按作品与分集隔离，不能把其他集的评论拼入当前列表。
 - `id` 是源内稳定、非空字符串；`author.name` 可为空，不得造昵称。正文至少有非空文字或有效图片，纯图片评论也要保留。`date` 保留原站显示文本或 ISO 时间；`likes` 和 `replyCount` 为非负数，`rating` 为 0–5，`spoiler` 标记剧透。
@@ -811,6 +844,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` 将 HTML 转成安全正文片段，保留文字、换行、链接、图片和引用，移除可执行内容；`Park.comments.text(text)` 将纯文本中的显式 HTTP(S) 地址拆成链接；`Park.comments.url(value, baseUrl)` 返回有效的 HTTP(S) URL，否则返回 null。作者头像、主页和正文 URL 均不得包含 userinfo。框架只渲染结构化内容，不执行原站 HTML；站点字段解析仍由插件负责，网络请求使用 `this.http`。
 
 `resolveContentLink` 只识别准确域名、已验证路径与参数；非本站目标返回 null。作品返回 `type: 'work'`，原站搜索返回 `type: 'search'`，其他安全页面可返回 `type: 'external'`。用户主页、评论锚点、日期、楼层与播放器时间戳不能误识别为作品。`searchLink` 接收完整原站 URL，保留关键词、筛选、分类及分页语义，返回既有 WorkPage；不能只提取关键词后丢弃其他参数，也不能访问写入端点。无法识别的链接保留原网页入口。
+
+## 只读点播弹幕
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+原生点播播放器默认关闭弹幕，仅在用户打开后按作品和分集读取。时间从本集开头起算，单位为秒。每集最多 10,000 条，使用稳定的字符串 ID 和不超过 256 个 UTF-16 代码单元的纯文本。读取失败时抛出错误。宿主按播放时间排序、去重，最多同时展示四条。
 
 ## 只读直播弹幕
 
@@ -859,3 +898,5 @@ liveChatEvent(state, event) {
 ## 酒馆
 
 酒馆源声明 `type: 'tavern', category: 'tavern'`，列表作品填写 `mediaKind: 'tavern'` 和 `tavernKind: 'character' | 'lorebook'`。实现 `tavernAsset(id)` 后运行时自动导出同名能力：返回 `{kind, format: 'json', data}`（完整 JSON 对象），或 `{kind: 'character', format: 'png', url}`（含标准卡片元数据的 PNG）。下载地址及每次重定向必须属于声明域的无凭据公网 HTTPS；资源上限 12 MiB。不要返回只有封面的图片或执行外部脚本。
+
+共享 Rust 客户端和 Web 服务端还支持角色卡 `{kind: 'character', format: 'charx', url}`。客户端从包内根目录读取 `card.json`，按 JSON 角色卡保存。客户端将最多 192 MiB 的压缩包写入临时文件。解压后的角色卡上限为 12 MiB。

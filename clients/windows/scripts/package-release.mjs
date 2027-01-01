@@ -158,6 +158,7 @@ if (command === 'metadata') {
       'Release',
       '-r',
       `win-${arch}`,
+      `-p:ParkNativeArch=${arch}`,
       '--self-contained',
       'true',
       '-o',
@@ -174,6 +175,14 @@ if (command === 'metadata') {
     const exePath = join(publishDir, 'HentaiPark.exe');
     if (!existsSync(exePath)) {
       throw new Error(`缺少发布可执行文件: ${exePath}`);
+    }
+    const machine = arch === 'arm64' ? 0xaa64 : 0x8664;
+    for (const name of ['HentaiPark.exe', 'park_ffi.dll']) {
+      const binary = readFileSync(join(publishDir, name));
+      const header = binary.readUInt32LE(0x3c);
+      if (binary.toString('ascii', header, header + 4) !== 'PE\0\0' || binary.readUInt16LE(header + 4) !== machine) {
+        throw new Error(`${name} 的架构与 ${arch} 工件不一致`);
+      }
     }
 
     // Bundle synced shared assets (runtime, 101+ sources, i18n, tag_translations, worldbook_terms, licenses)

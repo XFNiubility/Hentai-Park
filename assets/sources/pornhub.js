@@ -9,7 +9,7 @@ Park.register({
     "ru": {"成人视频播放数据解析失败": "Не удалось разобрать данные воспроизведения видео для взрослых", "综合成人视频，支持推荐、搜索和多清晰度播放": "Видео для взрослых с рекомендациями, поиском и выбором качества"},
     "ar": {"成人视频播放数据解析失败": "تعذر تحليل بيانات تشغيل الفيديو للبالغين", "综合成人视频，支持推荐、搜索和多清晰度播放": "فيديوهات للبالغين مع توصيات وبحث وخيارات جودة متعددة"},
   },
-  key: 'pornhub', name: 'Pornhub', version: '0.0.13', minAppVersion: '0.13.6', type: 'video', category: 'adult',
+  key: 'pornhub', name: 'Pornhub', version: '0.0.19', minAppVersion: '0.13.6', type: 'video', category: 'adult',
   color: '#FF9900', description: '综合成人视频，支持推荐、搜索和多清晰度播放',
   homepage: 'https://www.pornhub.com', domains: ['pornhub.com'], language: 'en',
   network: {mode: 'auto', origin: 'https://www.pornhub.com', vpnHint: true},
@@ -19,7 +19,13 @@ Park.register({
   idPattern: '^[a-z0-9]{5,64}$', idExample: '6aa2dcb8c56d1',
   defaultFeed: 'recommend', feeds: [
     {key: 'recommend', label: '推荐'},
-    {key: 'categories', label: '分类', options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}]},
+    {key: 'ranking', label: '排行榜', options: [
+      {key: 'sort', label: '排序', default: 'mv', values: [
+        {value:'mv', label:'最多观看'}, {value:'tr', label:'评分'}]},
+      {key: 'period', label: '周期', default: 'a', values: [
+        {value:'a', label:'全部'}, {value:'t', label:'今天'}, {value:'w', label:'本周'}, {value:'m', label:'本月'}, {value:'y', label:'本年'}]}]},
+    {key:'latest', label:'最新'},
+    {key: 'categories', label: '分类', directory: {option: 'category', mode: 'page'}, options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}]},
   ], searchHint: '搜索作品名或标签',
   settings: [{key: 'quality', type: 'select', label: '默认清晰度', default: '1080', options: [
     {value: '1080', label: '1080P'}, {value: '720', label: '720P'}, {value: '480', label: '480P'}, {value: '240', label: '240P'}]}],
@@ -44,14 +50,15 @@ Park.register({
     if (r.body.length > 4 * 1024 * 1024) throw Park.error('PARSE', '影片页面过大');
     return {html: r.body, doc: Park.html.parse(r.body), url: finalUrl.href};
   },
-  cards(doc) {
+  cards(doc, {requireCover = true} = {}) {
     const items = [], seen = new Set();
     for (const c of doc.querySelectorAll('li[data-video-vkey]')) {
       const a = c.querySelector('.title a[href]') || c.querySelector('a[href*="view_video.php"]'), img = c.querySelector('img');
       const m = a && /(?:\?|&)viewkey=([a-z0-9]{5,64})(?:&|$)/.exec(a.getAttribute('href') || '');
       const title = Park.html.text(a), cover = img && (img.getAttribute('data-image') || img.getAttribute('src'));
-      if (!m || !title || !/^https:\/\//.test(cover || '') || seen.has(m[1])) continue;
-      seen.add(m[1]); items.push({id: m[1], title, cover, coverAspect: 16/9, duration: Park.html.text(c.querySelector('.duration')),
+      const image = /^https:\/\//.test(cover || '') ? cover : undefined;
+      if (!m || !title || (requireCover && !image) || seen.has(m[1])) continue;
+      seen.add(m[1]); items.push({id: m[1], title, cover: image, coverAspect: 16/9, duration: Park.html.text(c.querySelector('.duration')),
         views: Park.utils.parseCount(Park.html.text(c.querySelector('.views var, .videoViews'))), uploader: Park.html.text(c.querySelector('.usernameWrap a, .uploaderLink'))});
     }
     return items;
@@ -75,6 +82,12 @@ Park.register({
       if (!/^\/categories\/[a-z0-9_-]+$/.test(category) && !/^\/video\?c=\d{1,6}$/.test(category)) throw Park.error('CONFIG', '视频分类无效');
       return this.listing(this.BASE + category, req, 'search');
     }
+    if (key === 'ranking') {
+      const {sort = 'mv', period = 'a'} = req.options || {};
+      if (!['mv','tr'].includes(sort) || !['a','t','w','m','y'].includes(period)) throw Park.error('CONFIG','筛选参数无效');
+      return this.listing(this.BASE + '/video?o=' + sort + (period === 'a' ? '' : '&t=' + period), req, 'feed');
+    }
+    if (key === 'latest') return this.listing(this.BASE + '/video?o=mr', req, 'feed');
     if (key !== 'recommend') throw Park.error('CONFIG', '未知视频列表');
     return this.listing(this.BASE + '/recommended', req, 'feed');
   },
@@ -120,14 +133,32 @@ Park.register({
     const sorts = [{value: 'newest', label: '最新'}, {value: 'popular', label: '热门'}];
     if (page > 1) return {items: [], page, hasNext: false, sorts};
     const url = this.BASE + '/view_video.php?viewkey=' + work, detail = await this.getPage(url);
-    const internal = /\/comment\/show\?id=(\d+)/.exec(detail.html)?.[1];
-    if (!internal) throw Park.error('PARSE', '评论数据无效');
-    const response = this.http.ensureOk(await this.http.get(this.BASE + '/comment/show', {params: {id: internal, popular: sort === 'popular' ? 1 : 0, what: 'video', page: 1}, headers: {Referer: url}}));
-    const doc = Park.html.parse(response.body), area = doc.querySelector('#commentsWrapper');
+    // 桌面版详情已内嵌评论，独立接口可能返回同一详情页，无法确认排序。
+    const desktop = detail.doc.querySelector('#cmtContent');
+    let area = desktop;
+    if (desktop) {
+      if (sort !== 'default') throw Park.error('UNSUPPORTED', '评论暂不支持此操作');
+      // 桌面页标题明确标零且容器为空时，才能确认没有评论。
+      if (!desktop.firstElementChild && !Park.html.text(desktop) &&
+          Park.html.text(detail.doc.querySelector('.cmtHeader h2 > span')) === '(0)') {
+        return {items: [], page, hasNext: false, sorts: []};
+      }
+    } else {
+      const internal = /\/comment\/show\?id=(\d+)/.exec(detail.html)?.[1];
+      if (!internal) throw Park.error('PARSE', '评论数据无效');
+      const response = this.http.ensureOk(await this.http.get(this.BASE + '/comment/show', {params: {id: internal, popular: sort === 'popular' ? 1 : 0, what: 'video', page: 1}, headers: {Referer: url}}));
+      area = Park.html.parse(response.body).querySelector('#commentsWrapper');
+      // 移动页的零计数在详情标签上，接口只返回空容器和表单。
+      const tab = detail.doc.querySelector('a.loadComments[href="#comments"]');
+      if (area && /\(\s*0\s*\)$/.test(Park.html.text(tab)) &&
+          !area.querySelector('.commentBlock, .commentMessage')) {
+        return {items: [], page, hasNext: false, sorts};
+      }
+    }
     if (!area) throw Park.error('PARSE', '评论数据无效');
     const items = [], seen = new Set();
-    for (const row of area.querySelectorAll('.commentBlock[data-id]')) {
-      const id = row.getAttribute('data-id');
+    for (const row of area.querySelectorAll(desktop ? '.commentBlock > .topCommentBlock' : '.commentBlock[data-id]')) {
+      const id = desktop ? /(?:^|\s)commentTag([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:\s|$)/i.exec(row.parentElement.className)?.[1] : row.getAttribute('data-id');
       if (!id || seen.has(id) || row.closest('#commentClone,.commentClone,[hidden]')) continue;
       const content = row.querySelector('.commentMessage'), body = Park.comments.html(content?.innerHTML || '', url);
       if (!body.length) continue;
@@ -137,18 +168,55 @@ Park.register({
         date: Park.html.text(row.querySelector('.date')), likes: Number(Park.html.text(row.querySelector('[class*="thumbsUpVote"]'))) || 0});
     }
     if (!items.length) throw Park.error('PARSE', '评论数据无效');
-    return {items, page, hasNext: false, sorts};
+    return {items, page, hasNext: false, sorts: desktop ? [] : sorts};
   },
   resolveContentLink(value) {
     const url = Park.url.site(this, value);
     if (!url) return null;
     if (/^\/(?:channels|model|pornstar|users)\/[a-z0-9_-]+(?:\/videos)?\/?$/i.test(url.pathname) && !url.search && !url.hash) {
-      return {type: 'search', url: url.href};
+      return {type: 'search', url: this.creatorVideos(url.href).href, authorPlaylist: true};
     }
     return null;
   },
   async searchLink(value, req = {}) {
-    return this.listing(this.pageUrl(value, 'creator'), req, 'creator');
+    const author = this.creatorVideos(value);
+    const page = Math.max(1, Math.floor(Number(req.page) || 1));
+    const url = req.cursor ? Park.url.site(this, req.cursor) : new URL(author);
+    if (!url || url.pathname.toLowerCase() !== author.pathname.toLowerCase()) {
+      throw Park.error('CONFIG', '视频列表地址无效');
+    }
+    if (!req.cursor && page > 1) url.searchParams.set('page', page);
+    const {doc, url: finalUrl} = await this.getPage(url.href);
+    if (new URL(finalUrl).pathname.toLowerCase().replace(/\/$/, '') !== author.pathname.toLowerCase()) {
+      throw Park.error('PARSE', '视频列表地址无效');
+    }
+    const grid = doc.querySelector('#showAllChanelVideos') || doc.querySelector('#mostRecentVideosSection') ||
+      doc.querySelector('#videoLists') || doc.querySelector('.videosListing .pageWrapper ul.videoList') ||
+      doc.querySelector('#videosSection') ||
+      doc.querySelector('ul.videos.videosGridWrapper');
+    if (!grid) throw Park.error('PARSE', '媒体数据无效');
+    const items = this.cards(grid, {requireCover: false});
+    const links = doc.querySelectorAll('link[rel="next"][href], .page_next a[href], a[rel="next"][href], .pagination a[href], .pagination3 a[href], nav[class*="pagination"] a[href]');
+    let cursor, laterPage = false;
+    for (const a of links) {
+      const next = Park.url.site(this, a.getAttribute('href'), finalUrl);
+      if (!next || next.pathname.toLowerCase().replace(/\/$/, '') !== author.pathname.toLowerCase()) continue;
+      const number = Number(next.searchParams.get('page') || a.getAttribute('data-page'));
+      if (number > page) laterPage = true;
+      if (number === page + 1) { cursor = next.href; break; }
+    }
+    if (!cursor && laterPage) {
+      const next = new URL(finalUrl);
+      next.searchParams.set('page', page + 1);
+      cursor = next.href;
+    }
+    return {items, page, hasNext: !!cursor, cursor};
+  },
+  creatorVideos(value) {
+    const url = Park.url.site(this, value);
+    const match = url && /^(\/(?:channels|model|pornstar|users)\/[a-z0-9_-]+)(?:\/videos)?\/?$/i.exec(url.pathname);
+    if (!match) throw Park.error('CONFIG', '视频列表地址无效');
+    return new URL(match[1] + '/videos', url.origin);
   },
   async detail(id) {
     id = this.validId(id);

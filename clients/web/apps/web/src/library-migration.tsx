@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptiveSheet } from '@hentai-park/design-system';
 import { api, type ApiWork, type LibraryEntry, type Source } from './api.js';
 import { CoverImage } from './cover-image.js';
@@ -6,19 +6,21 @@ import { t } from './i18n.js';
 import { errorMessage } from './page-ui.js';
 
 export function LibraryMigration({
-  items,
+  disabled, items,
   works,
   sources,
-  categories: _categories,
+  incognito,
   onComplete,
 }: {
+  disabled: boolean;
   items: LibraryEntry[];
   works: ApiWork[];
   sources: Source[];
-  categories: Record<string, string>;
+  incognito: boolean;
   onComplete: (failed: LibraryEntry[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [batch, setBatch] = useState<LibraryEntry[]>([]);
   const [index, setIndex] = useState(0);
   const [keyword, setKeyword] = useState('');
   const [source, setSource] = useState('__all__');
@@ -31,9 +33,14 @@ export function LibraryMigration({
   const [copyProgress, setCopyProgress] = useState(true);
   const [removeOld, setRemoveOld] = useState(true);
   const [failed, setFailed] = useState<LibraryEntry[]>([]);
+  const searchGeneration = useRef(0);
 
-  const current = items[index];
+  const current = batch[index];
+  const currentValid = current && items.some(item =>
+    item.source === current.source && item.workId === current.workId && item.version === current.version);
   const currentWork = works.find((work) => work.source === current?.source && work.workId === current?.workId);
+  const kind = currentWork?.mediaKind;
+  const canCopyProgress = !incognito && kind !== 'game';
   const targets = useMemo(
     () =>
       sources.filter(
@@ -41,24 +48,28 @@ export function LibraryMigration({
           item.enabled &&
           item.installed !== false &&
           item.source !== current?.source &&
+          (!kind || kind === 'unknown' || kind === 'mixed' || item.manifest?.type === kind) &&
           Boolean((item.manifest?.capabilities as Record<string, unknown> | undefined)?.search) &&
           Boolean((item.manifest?.capabilities as Record<string, unknown> | undefined)?.detail),
       ),
-    [sources, current?.source],
+    [sources, current?.source, kind],
   );
 
   useEffect(() => {
     if (open && current) {
       setKeyword(currentWork?.title ?? current.workId);
       setSource('__all__');
+      setLoading(false);
       setResults([]);
       setNotice('');
       setError('');
     }
+    return () => { searchGeneration.current += 1; };
   }, [open, index, current?.source, current?.workId]);
 
   const search = async () => {
     if (!keyword.trim() || !targets.length) return;
+    const generation = ++searchGeneration.current;
     setLoading(true);
     setError('');
     setResults([]);
@@ -66,8 +77,10 @@ export function LibraryMigration({
       if (source === '__all__') {
         const queue = [...targets];
         const gathered: ApiWork[] = [];
+        let completed = 0;
+        let lastError: unknown;
         const runWorker = async () => {
-          while (queue.length) {
+          while (queue.length && generation === searchGeneration.current) {
             const targetSrc = queue.shift()!;
             try {
               const res = await api.search({
@@ -77,16 +90,18 @@ export function LibraryMigration({
                 mediaKind: currentWork?.mediaKind,
                 limit: 8,
               });
-              if (res.items.length) {
+              completed += 1;
+              if (res.items.length && generation === searchGeneration.current) {
                 gathered.push(...res.items);
                 setResults([...gathered]);
               }
-            } catch {
-              /* Ignore individual source errors during fan-out */
+            } catch (reason) {
+              lastError = reason;
             }
           }
         };
         await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => runWorker()));
+        if (completed === 0 && lastError) throw lastError;
       } else {
         const value = await api.search({
           query: keyword.trim(),
@@ -95,17 +110,31 @@ export function LibraryMigration({
           mediaKind: currentWork?.mediaKind,
           limit: 20,
         });
-        setResults(value.items);
+        if (generation === searchGeneration.current) setResults(value.items);
       }
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (generation === searchGeneration.current) setError(errorMessage(reason));
     } finally {
-      setLoading(false);
+      if (generation === searchGeneration.current) setLoading(false);
+    }
+  };
+
+  // The live shelf can change after each migration. Advance through the selection
+  // taken when the sheet opened; a skipped item stays selected for a later try.
+  const advance = (remaining: LibraryEntry[]) => {
+    searchGeneration.current += 1;
+    setFailed(remaining);
+    if (index + 1 >= batch.length) {
+      setOpen(false);
+      onComplete(remaining);
+    } else {
+      setResults([]);
+      setIndex(index + 1);
     }
   };
 
   const migrate = async (target: ApiWork) => {
-    if (!current || busy) return;
+    if (!current || !currentValid || busy) return;
     setBusy(true);
     setError('');
     try {
@@ -116,10 +145,9 @@ export function LibraryMigration({
         toSource: target.source,
         toWorkId: target.workId,
         categories: copyCategories,
-        progress: copyProgress,
+        progress: canCopyProgress && copyProgress,
         removeOld,
       });
-      setFailed((value) => value.filter((item) => item !== current));
       setNotice(
         result.removed
           ? t('已迁移到新的站点')
@@ -127,14 +155,7 @@ export function LibraryMigration({
             ? t('已复制到新的站点；未匹配的进度保留在原收藏中')
             : t('已复制到新的站点'),
       );
-      const nextIndex = index + 1;
-      if (nextIndex >= items.length) {
-        onComplete(failed.filter((item) => item !== current));
-        setOpen(false);
-      } else {
-        setIndex(nextIndex);
-        setResults([]);
-      }
+      advance(failed.filter((item) => item !== current));
     } catch (reason) {
       setFailed((value) => [...value.filter((item) => item !== current), current]);
       setError(errorMessage(reason));
@@ -143,14 +164,15 @@ export function LibraryMigration({
     }
   };
 
-  if (!items.length) return null;
+  if (!items.length && !open) return null;
 
   return (
     <>
       <button
         className="chip"
-        disabled={busy}
+        disabled={busy || disabled}
         onClick={() => {
+          setBatch([...items]);
           setFailed([]);
           setIndex(0);
           setOpen(true);
@@ -169,13 +191,13 @@ export function LibraryMigration({
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 16 }}>
           {currentWork?.coverAuthorization ? (
-            <div style={{ width: 64, aspectRatio: '3 / 4', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}>
-              <CoverImage authorization={currentWork.coverAuthorization} alt={currentWork.title} />
+            <div className="migration-cover" style={{ width: 64, aspectRatio: '3 / 4', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}>
+              <CoverImage className="cover-image" authorization={currentWork.coverAuthorization} alt="" allowUnblur sourceBlurred={currentWork.coverBlurred} />
             </div>
           ) : null}
           <div>
             <strong>
-              {t('第 {value0}/{value1} 项', { value0: index + 1, value1: items.length })} · {currentWork?.title ?? current?.workId}
+              {t('第 {value0}/{value1} 项', { value0: index + 1, value1: batch.length })} · {currentWork?.title ?? current?.workId}
             </strong>
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
               {current?.source}
@@ -183,10 +205,23 @@ export function LibraryMigration({
           </div>
         </div>
 
+        {batch.length > 1 && current ? (
+          <button type="button" className="chip" disabled={busy}
+            onClick={() => advance([...failed.filter(item => item !== current), current])}>
+            {t('跳过')}
+          </button>
+        ) : null}
+
         <div className="form-row">
           <label>
             {t('目标站点')}
-            <select value={source} disabled={busy} onChange={(event) => setSource(event.target.value)}>
+            <select value={source} disabled={busy} onChange={(event) => {
+              searchGeneration.current += 1;
+              setSource(event.target.value);
+              setResults([]);
+              setError('');
+              setLoading(false);
+            }}>
               <option value="__all__">{t('全部可用站点（并发检索）')}</option>
               {targets.map((item) => (
                 <option key={item.source} value={item.source}>
@@ -218,14 +253,15 @@ export function LibraryMigration({
           </button>
         </div>
 
-        <fieldset disabled={busy}>
+        {!currentValid && !busy && <p role="status">{t('选择已变化，请重新确认。')}</p>}
+        <fieldset disabled={busy || !currentValid}>
           <legend>{t('迁移选项')}</legend>
           <label>
             <input type="checkbox" checked={copyCategories} onChange={(event) => setCopyCategories(event.target.checked)} />
             {t('复制分类')}
           </label>
           <label>
-            <input type="checkbox" checked={copyProgress} onChange={(event) => setCopyProgress(event.target.checked)} />
+            <input type="checkbox" disabled={!canCopyProgress} checked={canCopyProgress && copyProgress} onChange={(event) => setCopyProgress(event.target.checked)} />
             {t('复制阅读与播放进度')}
           </label>
           <label>
@@ -241,8 +277,8 @@ export function LibraryMigration({
           {results.map((result) => (
             <li key={result.source + ':' + result.workId} style={{ gap: 12 }}>
               {result.coverAuthorization ? (
-                <div style={{ width: 52, aspectRatio: '3 / 4', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}>
-                  <CoverImage authorization={result.coverAuthorization} alt={result.title} />
+                <div className="migration-cover" style={{ width: 52, aspectRatio: '3 / 4', borderRadius: 8, overflow: 'hidden', flexShrink: 0 }}>
+                  <CoverImage className="cover-image" authorization={result.coverAuthorization} alt="" allowUnblur sourceBlurred={result.coverBlurred} />
                 </div>
               ) : null}
               <span style={{ flex: 1 }}>
@@ -252,7 +288,7 @@ export function LibraryMigration({
                   {result.pages ? ` · ${result.pages}P` : ''}
                 </small>
               </span>
-              <button className="primary-link" disabled={busy} onClick={() => void migrate(result)}>
+              <button className="primary-link" disabled={busy || !currentValid} onClick={() => void migrate(result)}>
                 {t('选择并迁移')}
               </button>
             </li>

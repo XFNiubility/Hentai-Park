@@ -1,6 +1,9 @@
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { buildPolyfills } from '../../web/scripts/build-polyfills.mjs';
+import { probeScript } from '../../../tools/publish_sources.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const windowsRoot = resolve(scriptDir, '..');
@@ -50,6 +53,7 @@ ${contract.languages.map((l) => `        new(${q(l.id)}, ${q(l.name)}, ${q(l.tra
     ];
 
     public const string OfficialRepositoryBase = ${q(contract.officialRepositories.base)};
+    public const string LegacyOfficialRepositoryBase = ${q(contract.officialRepositories.legacyBase)};
     public static IReadOnlyList<string> OfficialChannels { get; } = [${arr(contract.officialRepositories.channels)}];
     public const string OfficialTagTranslationsChannel = ${q(contract.officialRepositories.tagTranslations)};
 }
@@ -66,8 +70,29 @@ await mkdir(assetsOut, { recursive: true });
 for (const folder of ['runtime', 'sources', 'i18n', 'tag_translations', 'worldbook_terms']) {
   await cp(join(repoRoot, 'assets', folder), join(assetsOut, folder), { recursive: true });
 }
+await cp(join(repoRoot, 'clients/linux/src/browser/ruffle.html'), join(assetsOut, 'runtime', 'ruffle.html'));
+await buildPolyfills(join(assetsOut, 'runtime', 'polyfills.js'));
 await cp(join(windowsRoot, 'locales'), join(assetsOut, 'windows-locales'), { recursive: true });
 await cp(join(repoRoot, 'LICENSE'), join(assetsOut, 'LICENSE'));
 await cp(join(repoRoot, 'docs/licenses'), join(assetsOut, 'licenses'), { recursive: true });
+
+// Keep template-provided capabilities available at cold start without launching WebView2.
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const runtime = (await readFile(join(assetsOut, 'runtime/park_runtime.js'), 'utf8')).replace(/^\uFEFF/, '');
+// 冷启动清单须和 WebView2 使用同一宿主能力。前缀只在探针内执行，不改变共享脚本及其身份。
+const probeRuntime = 'globalThis.Park = {__native: {authorSearch: true, mixedNovel: true}};\n' + runtime;
+const indexPath = join(assetsOut, 'sources/index.json');
+const index = JSON.parse(await readFile(indexPath, 'utf8'));
+index.runtimeSha256 = sha256(runtime);
+for (const entry of index.sources) {
+  const script = await readFile(join(assetsOut, 'sources', entry.file));
+  const { manifest } = probeScript(probeRuntime, script.toString('utf8'), entry.file);
+  if (manifest.key !== entry.key || manifest.version !== entry.version) {
+    throw new Error(`Bundled source mismatch: ${entry.file}`);
+  }
+  entry.scriptSha256 = sha256(script);
+  entry.manifest = manifest;
+}
+await writeFile(indexPath, JSON.stringify(index));
 
 console.log(`Synced Windows shared assets and generated PublicContract.g.cs (v${appVersion}+${buildNumber})`);

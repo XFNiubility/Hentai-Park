@@ -26,7 +26,7 @@ export function registerEvents(
     const reset =
       raw === undefined ||
       after > Number(range.last) ||
-      (after > 0 && range.first !== null && after < Number(range.first) - 1);
+      (range.first !== null && after < Number(range.first) - 1);
     if (reset) after = Number(range.last);
 
     reply.hijack();
@@ -100,8 +100,12 @@ export function registerEvents(
     let ticks = 0;
     heartbeatTimer = setInterval(() => {
       push();
-      if (!closed && ++ticks % 5 === 0) {
-        reply.raw.write(': heartbeat\n\n');
+      if (!closed && !reply.raw.destroyed && !reply.raw.writableNeedDrain && ++ticks % 5 === 0) {
+        try {
+          reply.raw.write(': heartbeat\n\n');
+        } catch {
+          stop();
+        }
       }
     }, 3000);
     heartbeatTimer.unref();

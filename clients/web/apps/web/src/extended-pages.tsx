@@ -1,13 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { SiteDate } from './site-date.js';
+import { uuid } from './uuid.js';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AppLocked } from './app-lock.js';
+import { useBackDismissable, usePageLifecycle } from './native.js';
 import { confirmAction, showToast } from '@hentai-park/design-system';
-import { api, request, type MediaTokenRequest } from './api.js';
+import { api, ApiError, request, type MediaTokenRequest } from './api.js';
 import { ContentImage } from './content-controls.js';
+import { RecoveryPage } from './page-ui.js';
 import { FilePicker } from './file-picker.js';
 import { t } from './i18n.js';
+import { requestTavernLeave } from './tavern-leave.js';
 import { TavernAssetEditor } from './tavern-editor.js';
 import { useMediaGrant } from './media-grant.js';
 import { TavernChat } from './tavern-chat.js';
 import { WorldbookTermPacks } from './worldbook-controls.js';
+import { MediaLightboxModal, type LightboxMediaItem } from './shared/media-lightbox.js';
+import { useOpenedSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
 const enc = encodeURIComponent;
@@ -196,9 +204,20 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
   const Heading = standalone ? 'h1' : 'h2';
   const [active, setActive] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [selected, setSelected] = useState<{ source: unknown; postId: unknown; mediaId: string }>();
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const closeGallery = useCallback(() => {
+    setSelected(undefined);
+    const target = opener.current;
+    opener.current = null;
+    requestAnimationFrame(() => {
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    });
+  }, []);
   useEffect(() => {
     setReveal(false);
     setActive('');
+    setSelected(undefined);
   }, [post.source, post.id, post.blocked, post.media]);
   if (post.blocked && !reveal) {
     return (
@@ -211,6 +230,26 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
     );
   }
   const media = Array.isArray(post.media) ? (post.media as Row[]) : [];
+  const gallery: LightboxMediaItem[] = media.flatMap((item) => {
+    if ((item.hiddenByPreferences && !reveal) || item.blurred || (post.locked && !item.previewOnly)
+      || (item.type !== 'image' && item.type !== 'video') || !item.mediaAuthorization) return [];
+    return [{ id: String(item.id), type: item.type, authorization: item.mediaAuthorization as MediaTokenRequest,
+      format: typeof item.format === 'string' ? item.format : undefined, caption: item.previewOnly ? t('仅原站公开预览') : undefined }];
+  });
+  const galleryIndex = selected && selected.source === post.source && selected.postId === post.id
+    ? gallery.findIndex(item => item.id === selected.mediaId) : -1;
+  const openGallery = (mediaId: string, button: HTMLButtonElement) => {
+    opener.current = button;
+    setActive('');
+    setSelected({ source: post.source, postId: post.id, mediaId });
+  };
+  const trigger = (item: Row, image: boolean) => {
+    const index = gallery.findIndex(entry => entry.id === String(item.id));
+    if (index < 0) return null;
+    const label = t('浏览相册') + ' · ' + (index + 1) + ' / ' + gallery.length;
+    return <button type="button" className={image ? 'post-gallery-open' : 'chip'} aria-label={label}
+      onClick={event => openGallery(String(item.id), event.currentTarget)}>{image ? null : label}</button>;
+  };
   return (
     <article className="feed-item" aria-label={String(post.title ?? t('帖子'))}>
       <Heading title={String(post.title ?? post.id)}>{String(post.title ?? post.id)}</Heading>
@@ -225,7 +264,7 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
           {post.blocked ? t('恢复屏蔽') : t('恢复隐藏预览')}
         </button>
       ) : null}
-      {post.date ? <time>{String(post.date)}</time> : null}
+      {post.date ? <SiteDate value={String(post.date)} /> : null}
       {post.locked ? <p>{t('原站锁定，仅显示明确公开的内容。')}</p> : null}
       <p style={{ whiteSpace: 'pre-wrap' }}>{String(post.text ?? '')}</p>
       {media.map((item) =>
@@ -239,7 +278,8 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
         ) : (
           <figure className="post-media" key={String(item.id)}>
             {item.type === 'image' ? (
-              <div style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+              <div className="post-gallery-target" style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+                {trigger(item, true)}
                 <ContentImage authorization={item.mediaAuthorization as MediaTokenRequest} alt={t('帖子图片')} />
               </div>
             ) : active === String(item.id) ? (
@@ -262,15 +302,19 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
                     <ContentImage authorization={item.previewAuthorization as MediaTokenRequest} alt={t('视频预览图')} />
                   </div>
                 ) : null}
-                <button className="chip" onClick={() => setActive(String(item.id))}>
+                <button className="chip" onClick={event => gallery.some(entry=>entry.id===String(item.id)) ? openGallery(String(item.id),event.currentTarget) : setActive(String(item.id))}>
                   {item.previewOnly ? t('播放公开预览') : t('播放此视频')}
                 </button>
               </>
             )}
+            {item.type === 'video' ? trigger(item, false) : null}
             {item.previewOnly ? <figcaption>{t('仅原站公开预览')}</figcaption> : null}
           </figure>
         ),
       )}
+      {galleryIndex >= 0 ? <MediaLightboxModal open title={String(post.title ?? post.id)} items={gallery} index={galleryIndex}
+        onIndexChange={index => setSelected({ source: post.source, postId: post.id, mediaId: gallery[index]!.id })}
+        onClose={closeGallery} /> : null}
       {(!post.locked && String(post.text ?? '').length > 0) || media.some((item) => !post.locked || item.previewOnly) ? (
         <details className="detail-secondary post-downloads">
           <summary>{t('下载')}</summary>
@@ -403,9 +447,8 @@ export function ChannelPage({
 
   const managementBody = (
     <>
-      <p>{t('保存到订阅不会在原站关注、加入或付费。访问内容仍由原站权限决定。')}</p>
       <form
-        className="form-row"
+        className="form-row channel-target"
         onSubmit={(e) => {
           e.preventDefault();
           void request<{ id: string }>(base + '/normalize', { method: 'POST', body: JSON.stringify({ input: draft }) })
@@ -422,13 +465,14 @@ export function ChannelPage({
             placeholder={typeof declaration.communityExample === 'string' ? declaration.communityExample : undefined}
           />
         </label>
-        <button className="primary-link">{t('打开频道')}</button>
+        <button className="primary-link" disabled={!draft.trim()}>{t('打开频道')}</button>
         <button className="chip" type="button" disabled={!draft.trim()} onClick={() => void save()}>
           {t('保存到本地订阅')}
         </button>
       </form>
-      <section>
-        <h2>{t('已保存频道')}</h2>
+      <p className="channel-note">{t('保存到订阅不会在原站关注、加入或付费。访问内容仍由原站权限决定。')}</p>
+      <section className="saved-channels">
+        {saved.data?.items.length ? <h2>{t('已保存频道')}</h2> : null}
         {saved.error ? (
           <p role="status">
             {saved.error}
@@ -443,7 +487,7 @@ export function ChannelPage({
         ) : (
           <div className="tag-row">
             {saved.data?.items.map((row) => (
-              <span key={String(row.id)} className="action-row" style={{ margin: 0 }}>
+              <span key={String(row.id)} className="removable-chip">
                 <button className="chip" onClick={() => open(String(row.id))}>
                   {String(row.label)}
                 </button>
@@ -531,7 +575,6 @@ export function ChannelPage({
         managementBody
       )}
       <section aria-label={t('完整帖子列表')}>
-        {!target ? <h2>{t('选择频道后浏览帖子')}</h2> : null}
         {posts.map((post) => (
           <PostCard key={String(post.id)} post={post} />
         ))}
@@ -560,6 +603,7 @@ export function ChannelPage({
 
 export function PostPage({ source, workId }: { source: string; workId: string }) {
   const value = usePage<Row>('/api/v1/posts/' + [source, workId].map(enc).join('/'));
+  const updateRead = useOpenedSubscription(!value.loading && !value.error && value.data?.source === source && value.data.id === workId);
   return (
     <>
       {value.loading ? (
@@ -577,6 +621,7 @@ export function PostPage({ source, workId }: { source: string; workId: string })
       ) : value.data ? (
         <PostCard post={value.data} standalone />
       ) : null}
+      {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
     </>
   );
 }
@@ -591,14 +636,67 @@ interface GameView {
   height: number;
 }
 
-export function GameResources({ source, workId, online = false }: { source: string; workId: string; online?: boolean }) {
+export function GameDownloadRecovery() {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const ticket = params.get('ticket');
+  const source = params.get('source');
+  const work = params.get('work');
+  const valid = ticket && /^[a-zA-Z0-9_-]{43}$/.test(ticket);
+  const back = source && work ? '/work/' + enc(source) + '/' + enc(work) : '/discover';
+  return (
+    <RecoveryPage title={t('下载失败')} detail={t('请求未能完成。')}>
+      {valid && <a className="primary-link" href={'/api/v1/game-files/' + ticket}>{t('重试下载')}</a>}
+      <a className={valid ? 'chip' : 'primary-link'} href={back}>
+        {source && work ? t('返回作品详情') : t('返回首页')}
+      </a>
+    </RecoveryPage>
+  );
+}
+
+export function GameResources({ source, workId, title, online = false }: { source: string; workId: string; title: string; online?: boolean }) {
   const [items, setItems] = useState<Row[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [resolved, setResolved] = useState<Row>();
+  const [confirmationUrl, setConfirmationUrl] = useState<string>();
   const [game, setGame] = useState<GameView>();
   const [attempt, setAttempt] = useState(0);
   const base = '/api/v1/games/' + [source, workId].map(enc).join('/');
+  const route=new URLSearchParams(location.search);
+  const selectedResource=route.get('gameResource');
+  const selectedChannel=route.get('gameChannel');
+  const retryScope=!!selectedResource && !!selectedChannel;
+  const scopedItems=retryScope ? items.filter(value=>value.id===selectedResource) : items;
+  async function enqueue(url:string) {
+    if (loading) return;
+    setLoading(true);setError('');
+    try {
+      await request(url+'/enqueue',{method:'POST',body:JSON.stringify({title})});
+      setResolved(undefined);showToast(t('已加入下载队列'),'success');
+    } catch(err) {setError(errorText(err));}
+    finally {setLoading(false);}
+  }
+  const currentRequest = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => currentRequest.current?.abort(), []);
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(t('已复制'), 'success');
+    } catch {
+      showToast(t('复制失败，请重试'), 'danger');
+    }
+  };
+  const copyAll = (value: Row) => {
+    const lines = [title];
+    const codes = value.extractionCodes as string[] | undefined;
+    for (const [index, url] of ((value.urls as string[]) ?? []).entries()) {
+      lines.push('', t('链接 {number}', { number: index + 1 }) + ': ' + url);
+      const code = codes?.[index] || value.extractionCode;
+      if (code) lines.push(t('提取码') + ': ' + code);
+    }
+    if (value.archivePassword) lines.push('', t('解压密码') + ': ' + value.archivePassword);
+    void copy(lines.join('\n'));
+  };
 
   useEffect(() => {
     if (online) return;
@@ -617,27 +715,55 @@ export function GameResources({ source, workId, online = false }: { source: stri
   }, [base, online, attempt]);
 
   const resolve = async (resource: Row, channel: Row) => {
-    const desc = channel.requiresReply
-      ? t('将向原站发送以下回复后获取链接：\n') + String(channel.replyText ?? '')
-      : undefined;
-    const ok = await confirmAction({
-      title: channel.requiresReply ? t('提交回复并获取资源链接？') : t('获取此资源渠道的当次链接？'),
-      description: desc,
+    if (currentRequest.current) return;
+    const requestScope = new AbortController();
+    currentRequest.current = requestScope;
+    const permissionKey = 'hp:game-reply:' + encodeURIComponent(source);
+    const needsReply = channel.requiresReply === true;
+    let alreadyAllowed = false;
+    if (needsReply) {
+      try { alreadyAllowed = localStorage.getItem(permissionKey) === 'allow'; }
+      catch { /* 浏览器禁用存储时保留逐次确认。 */ }
+    }
+    let remember = false;
+    const ok = alreadyAllowed || await confirmAction({
+      title: needsReply ? t('提交回复并获取资源链接？') : t('获取此资源渠道的当次链接？'),
+      description: needsReply ? <>
+        {t('将向原站发送以下回复后获取链接：\n') + String(channel.replyText ?? '')}
+        <br />
+        <label><input type="checkbox" onChange={event => { remember = event.currentTarget.checked; }} /> {t('这个站点不再询问')}</label>
+      </> : undefined,
     });
-    if (!ok) return;
+    if (!ok || requestScope.signal.aborted) {
+      currentRequest.current = undefined;
+      return;
+    }
+    if (needsReply && remember) {
+      try { localStorage.setItem(permissionKey, 'allow'); }
+      catch { /* 本次确认仍有效，下次明确选择渠道时重新询问。 */ }
+    }
     setLoading(true);
     setResolved(undefined);
+    setConfirmationUrl(undefined);
     try {
       setResolved(
         await request(base + '/resolve', {
           method: 'POST',
-          body: JSON.stringify({ resourceId: resource.id, channelId: channel.id, confirmed: true }),
+          signal: requestScope.signal,
+          body: JSON.stringify({ resourceId: resource.id, channelId: channel.id, consent: channel.consent, confirmed: true }),
         }),
       );
       setError('');
     } catch (err) {
-      setError(errorText(err));
+      if (!requestScope.signal.aborted) {
+        setError(errorText(err));
+        if (err instanceof ApiError && err.code === 'CONFIRM_REQUIRED') {
+          const address = (err.details as { confirmationUrl?: unknown } | undefined)?.confirmationUrl;
+          if (typeof address === 'string') setConfirmationUrl(address);
+        }
+      }
     } finally {
+      currentRequest.current = undefined;
       setLoading(false);
     }
   };
@@ -652,24 +778,28 @@ export function GameResources({ source, workId, online = false }: { source: stri
       </p>
       {online ? (
         game ? (
-          <GameSurface game={game} onClose={() => setGame(undefined)} />
+          <GameSurface key={game.gameId} game={game} title={title} onClose={() => setGame(undefined)} />
         ) : (
           <button
             className="primary-link"
             disabled={loading}
             onClick={() => {
+              if (currentRequest.current) return;
+              const scope = new AbortController();
+              currentRequest.current = scope;
               setLoading(true);
-              void request<GameView>(base + '/play', { method: 'POST', body: '{}' })
+              setError('');
+              void request<GameView>(base + '/play', { method: 'POST', body: '{}', signal: scope.signal })
                 .then(setGame)
-                .catch((err) => setError(errorText(err)))
-                .finally(() => setLoading(false));
+                .catch((err) => { if (!scope.signal.aborted) setError(errorText(err)); })
+                .finally(() => { currentRequest.current = undefined; if (!scope.signal.aborted) setLoading(false); });
             }}
           >
             {t('开始游玩')}
           </button>
         )
       ) : (
-        items.map((resource) => (
+        scopedItems.map((resource) => (
           <article key={String(resource.id)} className="feed-item">
             <h3>{String(resource.title || resource.id)}</h3>
             <p>
@@ -694,7 +824,7 @@ export function GameResources({ source, workId, online = false }: { source: stri
               </details>
             ) : null}
             <div className="action-row">
-              {((resource.channels as Row[]) ?? []).map((channel) => (
+              {((resource.channels as Row[]) ?? []).filter(channel=>!retryScope || channel.id===selectedChannel).map((channel) => (
                 <button
                   className="chip"
                   key={String(channel.id)}
@@ -710,30 +840,43 @@ export function GameResources({ source, workId, online = false }: { source: stri
         ))
       )}
 
+      {retryScope && !loading && !scopedItems.some(resource=>((resource.channels as Row[])??[]).some(channel=>channel.id===selectedChannel)) &&
+        <p role="status">{t('暂无游戏资源')}</p>}
       {resolved ? (
         <section className="settings-panel" aria-label={t('当次资源链接')} style={{ marginTop: 16 }}>
           <h3>{t('当次资源链接')}</h3>
           <div className="action-row">
             {resolved.downloadUrl ? (
-              <a className="primary-link" href={String(resolved.downloadUrl)} target="_blank" rel="noreferrer">
-                {t('下载资源文件')}
-              </a>
+              <>
+                <a className="primary-link" href={String(resolved.downloadUrl)} target="_blank" rel="noreferrer">{t('下载资源文件')}</a>
+                <button className="chip" disabled={loading} onClick={()=>void enqueue(String(resolved.downloadUrl))}>{t('加入下载队列')}</button>
+              </>
             ) : (
-              ((resolved.urls as string[]) ?? []).map((url, index) => (
-                <a key={url} className="primary-link" href={url} target="_blank" rel="noreferrer">
-                  {t('打开渠道 ')}
-                  {index + 1}
-                </a>
-              ))
+              ((resolved.urls as string[]) ?? []).map((url, index) => {
+                const code = (resolved.extractionCodes as string[] | undefined)?.[index];
+                return (
+                  <span key={index} className="action-row">
+                    <a className="primary-link" href={url} target="_blank" rel="noreferrer">
+                      {t('打开渠道 ')}{index + 1}
+                    </a>
+                    <button type="button" className="chip" onClick={() => void copy(url)}>{t('复制链接')}</button>
+                    {code && (
+                      <button type="button" className="chip" onClick={() =>
+                        void copy(code)
+                      }>
+                        {t('提取码：')}{code} ({t('复制')})
+                      </button>
+                    )}
+                  </span>
+                );
+              })
             )}
             {resolved.extractionCode ? (
               <button
                 type="button"
                 className="chip"
                 onClick={() =>
-                  void navigator.clipboard
-                    .writeText(String(resolved.extractionCode))
-                    .then(() => showToast(t('已复制提取码'), 'success'))
+                  void copy(String(resolved.extractionCode))
                 }
               >
                 {t('提取码：')}
@@ -745,15 +888,17 @@ export function GameResources({ source, workId, online = false }: { source: stri
                 type="button"
                 className="chip"
                 onClick={() =>
-                  void navigator.clipboard
-                    .writeText(String(resolved.archivePassword))
-                    .then(() => showToast(t('已复制解压密码'), 'success'))
+                  void copy(String(resolved.archivePassword))
                 }
               >
                 {t('解压密码：')}
                 {String(resolved.archivePassword)} ({t('复制')})
               </button>
             ) : null}
+            {Array.isArray(resolved.urls) && resolved.urls.length > 0 ? (
+              <button type="button" className="chip" onClick={() => copyAll(resolved)}>{t('复制全部')}</button>
+            ) : null}
+            <button type="button" className="chip" onClick={() => setResolved(undefined)}>{t('完成')}</button>
           </div>
         </section>
       ) : null}
@@ -762,6 +907,7 @@ export function GameResources({ source, workId, online = false }: { source: stri
       {error ? (
         <p role="alert" className="action-row">
           {error}
+          {confirmationUrl ? <a href={confirmationUrl} target="_blank" rel="noreferrer">{t('打开原站')}</a> : null}
           {!online ? (
             <button className="chip" onClick={() => setAttempt((value) => value + 1)}>
               {t('重试内容')}
@@ -773,50 +919,100 @@ export function GameResources({ source, workId, online = false }: { source: stri
   );
 }
 
-function GameSurface({ game, onClose }: { game: GameView; onClose: () => void }) {
+function GameSurface({ game, title, onClose }: { game: GameView; title: string; onClose: () => void }) {
   const lastPointer = useRef(0);
+  const positioned = useRef(false);
   const exit = useRef<HTMLButtonElement | null>(null);
   const held = useRef(new Set<string>());
   const image = useRef<HTMLImageElement | null>(null);
   const [frame, setFrame] = useState('');
   const [error, setError] = useState('');
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const update = () => setFull(document.fullscreenElement?.classList.contains('game-surface') === true);
+    document.addEventListener('fullscreenchange', update);
+    return () => document.removeEventListener('fullscreenchange', update);
+  }, []);
   const [showPad, setShowPad] = useState(() => typeof matchMedia === 'function' && matchMedia('(any-pointer: coarse)').matches);
 
+  const audio = useRef<HTMLAudioElement>(null);
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const [inView, setInView] = useState(true);
+  const locked = useContext(AppLocked);
+  usePageLifecycle(setVisible);
+  const suspended = !visible || locked;
+  const importAttempt = useRef(0);
+  const [importing, setImporting] = useState(false);
   useEffect(() => {
+    if (locked) setImporting(false);
+    return () => { importAttempt.current++; };
+  }, [game.gameId, locked]);
+  const hasFrame = !!frame;
+  useEffect(() => {
+    if (!hasFrame || !image.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry) setInView(entry.isIntersecting && entry.intersectionRatio > 0);
+    }, {threshold: [0, 0.001]});
+    observer.observe(image.current);
+    return () => observer.disconnect();
+  }, [hasFrame, full]);
+
+  useEffect(() => () => { if (frame) URL.revokeObjectURL(frame); }, [frame]);
+  useEffect(() => {
+    if (suspended) {
+      audio.current?.pause();
+      audio.current?.load();
+      return;
+    }
     const abort = new AbortController();
-    let url = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let frameHandle = 0;
+    const schedule = (foreground: boolean) => {
+      if (foreground) {
+        // The response time is already the natural pacing signal for a frame
+        // stream. Waiting a fixed 100ms after every JPEG adds input latency
+        // and caps smooth sessions at roughly ten updates per second.
+        frameHandle = requestAnimationFrame(() => void load());
+      } else timer = setTimeout(load, 45000);
+    };
+    // Offscreen but foreground: renew the existing 90 s session without rendering a JPEG.
+    // Background tabs and locked screens send neither frames nor renewals.
     const load = async () => {
       try {
-        const response = await fetch(game.frameUrl, { signal: abort.signal, credentials: 'include' });
+        const response = await fetch(game.frameUrl, {
+          method: inView ? 'GET' : 'HEAD', signal: abort.signal, credentials: 'include',
+        });
         if (!response.ok) throw Error(t('游戏会话已结束，请重新开始。'));
-        const next = URL.createObjectURL(await response.blob());
-        if (abort.signal.aborted) {
-          URL.revokeObjectURL(next);
-          return;
+        if (inView) {
+          const blob = await response.blob();
+          if (abort.signal.aborted) return;
+          setFrame(URL.createObjectURL(blob));
         }
-        if (url) URL.revokeObjectURL(url);
-        url = next;
-        setFrame(next);
-        timer = setTimeout(load, 100);
+        if (!abort.signal.aborted) schedule(inView);
       } catch (err) {
         if (!abort.signal.aborted) setError(errorText(err));
       }
     };
-    void load();
-    const close = () => void request(game.closeUrl, { method: 'POST', body: '{}', keepalive: true }).catch(() => {});
-    window.addEventListener('pagehide', close);
+    if (inView) void load();
+    else timer = setTimeout(load, 45000);
     return () => {
       abort.abort();
       if (timer) clearTimeout(timer);
-      if (url) URL.revokeObjectURL(url);
+      if (frameHandle) cancelAnimationFrame(frameHandle);
+    };
+  }, [game.frameUrl, inView, suspended]);
+
+  useEffect(() => {
+    const close = () => void request(game.closeUrl, { method: 'POST', body: '{}', keepalive: true }).catch(() => {});
+    window.addEventListener('pagehide', close);
+    return () => {
       window.removeEventListener('pagehide', close);
       close();
     };
   }, [game]);
 
   const input = (body: Row) =>
-    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: crypto.randomUUID() }) }).catch((err) =>
+    void request(game.inputUrl, { method: 'POST', body: JSON.stringify({ ...body, requestKey: uuid() }) }).catch((err) =>
       setError(errorText(err)),
     );
 
@@ -834,6 +1030,23 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     held.current.clear();
   };
 
+  useEffect(() => {
+    const suspend = () => release();
+    window.addEventListener('blur', suspend);
+    window.addEventListener('hp:app-locked', suspend);
+    document.addEventListener('visibilitychange', suspend);
+    return () => {
+      window.removeEventListener('blur', suspend);
+      window.removeEventListener('hp:app-locked', suspend);
+      document.removeEventListener('visibilitychange', suspend);
+      suspend();
+    };
+  }, [game]);
+
+  useEffect(() => {
+    if (suspended || !inView) release();
+  }, [suspended, inView, game]);
+
   const key = (event: React.KeyboardEvent) => {
     event.preventDefault();
     if (event.key === 'Escape' && event.shiftKey) {
@@ -847,47 +1060,108 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     input({ action: event.type === 'keydown' ? 'keyDown' : 'keyUp', key: k });
   };
 
-  const tapVirtualKey = (k: string, down: boolean) => {
-    if (down) held.current.add(k);
-    else held.current.delete(k);
-    input({ action: down ? 'keyDown' : 'keyUp', key: k });
-  };
+  const virtualKey = (key: string) => ({
+    onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      held.current.add(key);
+      input({ action: 'keyDown', key });
+    },
+    onLostPointerCapture: () => {
+      if (held.current.delete(key)) input({ action: 'keyUp', key });
+    },
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail === 0) {
+        input({ action: 'keyDown', key });
+        input({ action: 'keyUp', key });
+      }
+    },
+  });
 
+  const downloadCopy = (data: Awaited<ReturnType<typeof api.gameSavesExport>>) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `game-save-${game.gameId.slice(0, 8)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(t('游戏存档已导出'), 'success');
+  };
   const exportSaves = async () => {
     try {
-      const data = await api.gameSavesExport(game.gameId);
-      const blob = new Blob([JSON.stringify(data.saves, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `game-save-${game.gameId.slice(0, 8)}.json`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(t('游戏存档已导出'), 'success');
+      downloadCopy(await api.gameSavesExport(game.gameId));
     } catch (err) {
       setError(errorText(err));
     }
   };
-
   const importSaves = async (file: File) => {
+    if (importing || locked) return;
+    const attempt = ++importAttempt.current;
+    setImporting(true);
+    setError('');
     try {
-      const parsed = JSON.parse(await file.text()) as Record<string, string>;
-      const res = await api.gameSavesImport(game.gameId, parsed);
-      showToast(`${t('已导入存档条目：')}${res.imported}`, 'success');
+      const invalid = new Error(t('存档格式或所属游戏不匹配'));
+      if (file.size > 16 * 1024 * 1024) throw invalid;
+      const text = await file.text();
+      let data: Row;
+      try { data = JSON.parse(text); } catch { throw invalid; }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw invalid;
+      const entries = data.localStorage;
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
+          Object.keys(entries).length > 2000 || new Blob([JSON.stringify(entries)]).size > 8 * 1024 * 1024 ||
+          Object.entries(entries).some(([key, value]) => key.length > 512 || typeof value !== 'string')) throw invalid;
+      const current = await api.gameSavesExport(game.gameId);
+      if (attempt !== importAttempt.current) return;
+      const versioned = data.format === 'hentai-park-game-save' && data.version === 1;
+      const merge = versioned && data.game === undefined && data.origin === undefined &&
+        data.workId === current.workId && data.storageId === current.storageId;
+      if (data.source !== current.source || (data.format !== undefined && !versioned) ||
+          (data.workId !== undefined && data.workId !== current.workId) ||
+          (data.storageId !== undefined && data.storageId !== current.storageId) ||
+          (!merge && (data.game !== current.game || data.origin !== current.origin))) throw invalid;
+      const count = Object.keys(entries).length;
+      const previous = Object.keys(current.localStorage);
+      const ok = await confirmAction({
+        title: merge ? t('合并游戏存档？') : t('替换游戏存档？'),
+        description: <>
+          <strong>{title}</strong><br />
+          {t('本地存储现有 {before} 项，文件中有 {count} 项。', {before: previous.length, count})}<br />
+          {merge ? t('保留其他项，覆盖同名项并重新加载游戏。') : t('将替换全部本地存档并重新加载游戏。')}<br />
+          <button className="chip" type="button" onClick={() => downloadCopy(current)}>{t('导出存档')}</button>
+        </>,
+        confirmLabel: t('导入存档'), danger: true,
+      });
+      if (!ok || attempt !== importAttempt.current) return;
+      // A running game may have saved again while the confirmation was visible.
+      const latest = await api.gameSavesExport(game.gameId);
+      if (attempt !== importAttempt.current) return;
+      if (latest.origin !== current.origin || latest.game !== current.game || latest.source !== current.source ||
+          latest.workId !== current.workId || Object.keys(latest.localStorage).length !== previous.length ||
+          previous.some(key => current.localStorage[key] !== latest.localStorage[key]))
+        throw new Error(t('内容已发生变化，请刷新后重试。'));
+      const res = await api.gameSavesImport(game.gameId, data);
+      if (attempt === importAttempt.current) showToast(`${t('已导入存档条目：')}${res.keys}`, 'success');
     } catch (err) {
-      setError(errorText(err));
+      if (attempt === importAttempt.current) setError(errorText(err));
+    } finally {
+      if (attempt === importAttempt.current) setImporting(false);
     }
   };
-
   return (
     <section className="game-surface" aria-label={t('在线游戏画面')}>
+      <div className="game-canvas">
       {frame ? (
         <img
           ref={image}
           src={frame}
           alt={t('在线游戏实时画面')}
           tabIndex={0}
-          style={{ width: '100%', maxWidth: 960, touchAction: 'none', borderRadius: 12 }}
+          style={{ touchAction: 'none', borderRadius: 12 }}
+          onLoad={event => {
+            if (positioned.current) return;
+            positioned.current = true;
+            if (showPad) event.currentTarget.scrollIntoView({ block: 'start' });
+          }}
           onContextMenu={(e) => e.preventDefault()}
           onPointerDown={(e) => {
             e.currentTarget.focus();
@@ -895,6 +1169,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             input({ action: 'pointerDown', ...pointer(e) });
           }}
           onPointerUp={(e) => input({ action: 'pointerUp', ...pointer(e) })}
+          onPointerCancel={(e) => input({ action: 'pointerUp', ...pointer(e) })}
           onPointerMove={(e) => {
             if (performance.now() - lastPointer.current < 33) return;
             lastPointer.current = performance.now();
@@ -914,32 +1189,28 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowUp', true)}
-              onPointerUp={() => tapVirtualKey('ArrowUp', false)}
+              {...virtualKey('ArrowUp')}
             >
               ↑
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowLeft', true)}
-              onPointerUp={() => tapVirtualKey('ArrowLeft', false)}
+              {...virtualKey('ArrowLeft')}
             >
               ←
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowRight', true)}
-              onPointerUp={() => tapVirtualKey('ArrowRight', false)}
+              {...virtualKey('ArrowRight')}
             >
               →
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowDown', true)}
-              onPointerUp={() => tapVirtualKey('ArrowDown', false)}
+              {...virtualKey('ArrowDown')}
             >
               ↓
             </button>
@@ -960,8 +1231,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
                 key={k}
                 type="button"
                 className="chip"
-                onPointerDown={() => tapVirtualKey(k, true)}
-                onPointerUp={() => tapVirtualKey(k, false)}
+                {...virtualKey(k)}
               >
                 {label}
               </button>
@@ -970,30 +1240,50 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
         </div>
       ) : null}
 
+      </div>
       <div className="action-row" style={{ marginTop: 12 }}>
-        <button type="button" className="chip" aria-pressed={showPad} onClick={() => setShowPad((v) => !v)}>
+        {document.fullscreenEnabled && <button type="button" className="chip" onClick={async event=>{
+          const surface=event.currentTarget.closest('.game-surface');
+          if(!surface)return;
+          release();
+          try {
+            if(document.fullscreenElement===surface)await document.exitFullscreen();
+            else await surface.requestFullscreen();
+          }catch{setError(t('全屏不可用'));}
+        }}>{t(full ? '退出全屏' : '全屏')}</button>}
+        <button type="button" className="chip" aria-pressed={showPad} onClick={() => {
+          release();
+          setShowPad((value) => !value);
+          if (!showPad) requestAnimationFrame(() => image.current?.scrollIntoView({ block: 'start' }));
+        }}>
           {t('虚拟手柄')}
         </button>
-        <button type="button" className="chip" onClick={() => void exportSaves()}>
-          {t('导出存档')}
-        </button>
-        <FilePicker
-          label={t('导入存档')}
-          accept="application/json,.json"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void importSaves(f);
-            e.target.value = '';
-          }}
-        />
         <button ref={exit} className="chip danger-action" onClick={onClose}>
           {t('关闭游戏并保存本地状态')}
         </button>
+        <details className="game-saves">
+          <summary>{t('游戏存档')}</summary>
+          <div className="action-row">
+            <button type="button" className="chip" onClick={() => void exportSaves()}>
+              {t('导出存档')}
+            </button>
+            <FilePicker
+              label={t('导入存档')}
+            disabled={importing || locked}
+              accept="application/json,.json"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void importSaves(f);
+                e.target.value = '';
+              }}
+            />
+          </div>
+        </details>
       </div>
 
       <details className="detail-secondary">
         <summary>{t('游戏音频')}</summary>
-        <audio controls preload="none" src={game.audioUrl} aria-label={t('游戏音频')} />
+        <audio ref={audio} controls preload="none" src={suspended ? undefined : game.audioUrl} aria-label={t('游戏音频')} />
       </details>
       {error ? (
         <p role="alert" className="action-row">
@@ -1069,6 +1359,15 @@ function normalizeLoreEntries(entries: unknown): Array<{ id: string; keys: strin
 
 function TavernAsset({ asset, onDeleted, onSaved }: { asset: Row; onDeleted?: () => void; onSaved?:(asset:Row)=>void }) {
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (!editing) return;
+    const close = (event: Event) => {
+      event.preventDefault();
+      requestTavernLeave(() => setEditing(false), true);
+    };
+    window.addEventListener('hp:close-asset-editor', close);
+    return () => window.removeEventListener('hp:close-asset-editor', close);
+  }, [editing]);
 
   const data = (asset.data ?? {}) as Row;
   const card = (data.data ?? data) as Row;
@@ -1121,9 +1420,9 @@ function TavernAsset({ asset, onDeleted, onSaved }: { asset: Row; onDeleted?: ()
           <button className="chip" onClick={exportAsset}>
             {t('导出原格式文件')}
           </button>
-          {asset.assetId ? <button className="chip" onClick={() => setEditing((value) => !value)}>{editing ? t('关闭编辑') : t('编辑')}</button> : null}
+          {asset.assetId ? <button className="chip" onClick={() => { if (!editing) setEditing(true); else requestTavernLeave(() => setEditing(false), true); }}>{editing ? t('关闭编辑') : t('编辑')}</button> : null}
           {asset.assetId ? (
-            <button type="button" className="chip danger-action" onClick={() => void removeAsset()}>
+            <button type="button" className="chip danger-action" onClick={() => { requestTavernLeave(() => void removeAsset()); }}>
               {t('删除资源')}
             </button>
           ) : null}
@@ -1170,6 +1469,22 @@ export function TavernLibraryPage() {
   const [selected, setSelected] = useState<Row>();
   const [error, setError] = useState('');
   const [creating,setCreating]=useState<Row>();
+  const [desktopWorkspace, setDesktopWorkspace] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 960px)').matches : false,
+  );
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 960px)');
+    const update = () => setDesktopWorkspace(media.matches);
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+  useBackDismissable(!!creating || !!selected, () => {
+    if (!window.dispatchEvent(new Event('hp:close-asset-editor', { cancelable: true }))) return;
+    requestTavernLeave(() => {
+      setCreating(undefined);
+      setSelected(undefined);
+    });
+  }, true);
   const [query,setQuery]=useState('');
   const [pins,setPins]=useState<string[]>(()=>{try{const value=JSON.parse(localStorage.getItem('hp:tavern-pins')??'[]');return Array.isArray(value)?value.filter(id=>typeof id==='string'):[];}catch{return [];}});
   function togglePin(id:string){
@@ -1186,10 +1501,22 @@ export function TavernLibraryPage() {
     setSelected(undefined);
     setCreating({kind,data});
   }
-  const open = (id: string) =>
-    void request<Row>('/api/v1/tavern/assets/' + enc(id))
-      .then(setSelected)
-      .catch((err) => setError(errorText(err)));
+  const opening = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => opening.current?.abort(), [selected, creating]);
+  const open = (id: string) => {
+    opening.current?.abort();
+    if (id === selected?.assetId) return;
+    const controller = new AbortController();
+    opening.current = controller;
+    void request<Row>('/api/v1/tavern/assets/' + enc(id), { signal: controller.signal })
+      .then(asset => {
+        if (controller.signal.aborted) return;
+        requestTavernLeave(() => {
+          if (!controller.signal.aborted) setSelected(asset);
+        });
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorText(err)); });
+  };
 
   const importFile = async (file: File) => {
     try {
@@ -1221,33 +1548,64 @@ export function TavernLibraryPage() {
   };
 
   if(creating) return <>
-    <header className="page-header"><h1>{creating.kind==='character'?t('角色卡'):t('世界书')}</h1>
-    <button className="chip" onClick={()=>setCreating(undefined)}>{t('返回资源列表')}</button></header>
-    <TavernAssetEditor asset={creating} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
+    <TavernAssetEditor asset={creating} onExit={() => setCreating(undefined)} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
   </>;
+  const empty = result.data && !result.data.items.length && !selected;
+  const creationActions = (
+    <>
+      <button className="primary-link" onClick={() => create('character')}>{t('新建')} · {t('角色卡')}</button>
+      <button className="chip" onClick={() => create('lorebook')}>{t('新建')} · {t('世界书')}</button>
+      <FilePicker
+        label={t('导入JSON或PNG')}
+        accept="application/json,image/png,.json,.png"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void importFile(file);
+          e.target.value = '';
+        }}
+      />
+    </>
+  );
+  const assetListBody = (
+    <>
+      <label className="form-row">{t('搜索')}<input type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+      <label className="form-row">{t('排序')}<select value={sort} onChange={e=>setSort(e.target.value)}><option value="updated">{t('最近更新')}</option><option value="name">{t('名称')}</option></select></label>
+      {query && !assets.length && <p role="status">{t('没有匹配结果，可修改关键词或筛选条件后重试。')}</p>}
+      <ul className="chapter-list tavern-asset-list">
+        {assets.map((item) => {
+          const isCurrent = selected && String(selected.assetId) === String(item.assetId);
+          return (
+            <li key={String(item.assetId)} data-selected={isCurrent ? 'true' : undefined}>
+              <button
+                className="chapter-row-button"
+                aria-current={isCurrent ? 'true' : undefined}
+                onClick={() => open(String(item.assetId))}
+              >
+                <strong>{String(item.name)}</strong>
+                <span className="chapter-state">{item.kind === 'lorebook' ? t('世界书') : t('角色卡')}</span>
+              </button>
+              <button className="chip" aria-label={(pins.includes(String(item.assetId)) ? t('取消置顶') : t('置顶')) + ' · ' + item.name} aria-pressed={pins.includes(String(item.assetId))} onClick={()=>togglePin(String(item.assetId))}>{pins.includes(String(item.assetId))?t('取消置顶'):t('置顶')}</button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+  const hasAssets = Boolean(result.data?.items.length);
+  const showDesktopSidebar = Boolean(desktopWorkspace && selected && hasAssets);
   return (
     <>
       <header className="page-header">
         <div>
           <h1>{t(selected ? '会话' : '酒馆资源库')}</h1>
-          {!selected ? <p>{t('管理角色卡、世界书与多模型对话工作台。')}</p> : null}
         </div>
         <div className="action-row" style={{ margin: 0 }}>
           {selected ? (
-            <button type="button" className="chip" onClick={() => setSelected(undefined)}>
+            <button type="button" className="chip" onClick={() => requestTavernLeave(() => setSelected(undefined))}>
               {t('返回资源列表')}
             </button>
           ) : null}
-          {!selected && !creating && <><button className="chip" onClick={()=>create('character')}>{t('新建')} · {t('角色卡')}</button><button className="chip" onClick={()=>create('lorebook')}>{t('新建')} · {t('世界书')}</button></>}
-          <FilePicker
-            label={t('导入JSON或PNG')}
-            accept="application/json,image/png,.json,.png"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void importFile(file);
-              e.target.value = '';
-            }}
-          />
+          {!empty && !selected && creationActions}
         </div>
       </header>
       {result.loading ? <p role="status">{t('正在读取资源库')}</p> : null}
@@ -1260,35 +1618,43 @@ export function TavernLibraryPage() {
         </p>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
-      {selected ? (
-        <TavernAsset
-          key={String(selected.assetId)}
-          asset={selected}
-          onSaved={value=>{setSelected(value);result.retry();}}
-          onDeleted={() => {
-            setSelected(undefined);
-            result.retry();
-          }}
-        />
+      <div className={'tavern-workspace' + (showDesktopSidebar ? ' has-sidebar' : '')}>
+        {showDesktopSidebar ? (
+          <aside className="tavern-library-list tavern-library-sidebar" aria-label={t('酒馆资源库')}>
+            <h2 className="tavern-sidebar-heading">{t('酒馆资源库')}</h2>
+            {assetListBody}
+          </aside>
+        ) : null}
+        {selected ? (
+          <div className="tavern-workspace-main">
+            <TavernAsset
+              key={String(selected.assetId)}
+              asset={selected}
+              onSaved={value=>{setSelected(value);result.retry();}}
+              onDeleted={() => {
+                setSelected(undefined);
+                result.retry();
+              }}
+            />
+          </div>
+        ) : null}
+        {hasAssets && !showDesktopSidebar ? (
+          <details className="detail-secondary tavern-library-list" open={!selected}>
+            <summary>{t('酒馆资源库')}</summary>
+            {assetListBody}
+          </details>
+        ) : null}
+      </div>
+      {empty ? (
+        <section className="tavern-library-empty">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="var(--control-accent)" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
+            <path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-6 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z M7 9h10 M7 12h6" />
+          </svg>
+          <h2>{t('还没有保存的资源')}</h2>
+          <p>{t('管理角色卡、世界书与多模型对话工作台。')}</p>
+          <div className="action-row">{creationActions}</div>
+        </section>
       ) : null}
-      <details className="detail-secondary tavern-library-list" open={!selected}>
-        <summary>{t('酒馆资源库')}</summary>
-        <label className="form-row">{t('搜索')}<input type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label>
-        <label className="form-row">{t('排序')}<select value={sort} onChange={e=>setSort(e.target.value)}><option value="updated">{t('最近更新')}</option><option value="name">{t('名称')}</option></select></label>
-        {query && !assets.length && <p role="status">{t('没有匹配结果，可修改关键词或筛选条件后重试。')}</p>}
-        <ul className="chapter-list tavern-asset-list">
-          {assets.map((item) => (
-            <li key={String(item.assetId)} style={{display:'flex',alignItems:'center'}}>
-              <button className="chapter-row-button" onClick={() => open(String(item.assetId))}>
-                <strong>{String(item.name)}</strong>
-                <span className="chapter-state">{item.kind === 'lorebook' ? t('世界书') : t('角色卡')}</span>
-              </button>
-              <button className="chip" aria-pressed={pins.includes(String(item.assetId))} onClick={()=>togglePin(String(item.assetId))}>{pins.includes(String(item.assetId))?t('取消置顶'):t('置顶')}</button>
-            </li>
-          ))}
-        </ul>
-      </details>
-      {result.data && !result.data.items.length ? <p>{t('还没有保存的资源')}</p> : null}
       <details className="detail-secondary">
         <summary>{t('世界书词包')}</summary>
         <WorldbookTermPacks />

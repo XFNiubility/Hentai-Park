@@ -1,15 +1,140 @@
 using Microsoft.Data.Sqlite;
 using Park.Core.Configuration;
+using Park.Native;
 
 namespace Park.Library;
 
-/// <summary>
-/// SQLite WAL database 100% schema-aligned with Android lib/data/database.dart (v7),
-/// lib/subscriptions/schema.dart, and lib/tavern/schema.dart.
-/// </summary>
 public sealed class ParkDatabase : IAsyncDisposable, IDisposable
 {
-    public const int CurrentSchemaVersion = 7;
+    public Task<Park.Native.Bindings.TavernTextRevision[]> TavernVersionsAsync(string uid,CancellationToken ct) =>
+        Progress.TavernVersionsAsync(uid,ct);
+    public const int CurrentSchemaVersion = 10;
+    internal WindowProgress Progress { get; private set; } = null!;
+    public Task<Park.Native.Bindings.NovelNote[]> NovelWorkNotesAsync(string source, string work, CancellationToken ct) =>
+        Progress.NovelWorkNotesAsync(source, work, ct);
+    public Task ChangeNovelNoteAsync(Park.Native.Bindings.ChapterKey chapter, Park.Native.Bindings.NovelNote entry,
+        long? expectedTime, bool remove, CancellationToken ct) => Progress.ChangeNovelNoteAsync(chapter, entry, expectedTime, remove, ct);
+    public Task<Park.Native.Bindings.TavernEntry[]> TavernCatalogAsync(CancellationToken ct=default) => Progress.TavernCatalogAsync(ct);
+    public async Task<TavernBookLine[]> TavernBookAsync(string id,CancellationToken ct=default) =>
+        TavernBookLine.Read(await Progress.SavedTavernBookAsync(id,ct).ConfigureAwait(false));
+    public async Task<TavernLorePreview> PreviewTavernLoreAsync(string id,string sample,CancellationToken ct=default)
+    {
+        var content=await Progress.SavedTavernBookAsync(id,ct).ConfigureAwait(false);
+        var preview=await Task.Run(()=>TavernLorePreview.Evaluate(content,sample),ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return preview;
+    }
+    public Task<Park.Native.Bindings.TavernEditor> TavernCharacterAsync(string id,CancellationToken ct=default) =>
+        Progress.SavedTavernCharacterAsync(id,ct);
+    public async Task<string> ImportTavernCardAsync(Stream input,CancellationToken ct=default) =>
+        await Progress.ImportTavernCardAsync(await ReadTavernFileAsync(input,12*1024*1024,ct).ConfigureAwait(false),ct).ConfigureAwait(false);
+    public Task PinTavernAsync(string id,bool pinned,CancellationToken ct=default) => Progress.PinTavernAsync(id,pinned,ct);
+    public Task DeleteTavernAsync(string id,CancellationToken ct=default) => Progress.DeleteTavernAsync(id,ct);
+    public async Task<string> ImportTavernBookAsync(Stream input,CancellationToken ct=default) =>
+        await Progress.ImportTavernBookAsync(await ReadTavernFileAsync(input,12*1024*1024,ct).ConfigureAwait(false),ct).ConfigureAwait(false);
+    public async Task ImportTavernFileAsync(Stream input,CancellationToken ct=default) =>
+        await Progress.ImportTavernFileAsync(await ReadTavernFileAsync(input,32*1024*1024,ct).ConfigureAwait(false),ct).ConfigureAwait(false);
+    public async Task<TavernLoreDraft> OpenLoreDraftAsync(string? id,CancellationToken ct=default){
+        var scope=AppSettings.Instance.BeginPlaybackHistory();
+        var raw=await Progress.ReadEditableLoreAsync(id,!scope.Enabled,ct).ConfigureAwait(false);
+        return new TavernLoreDraft(id,scope,raw,Progress);
+    }
+    public Task<string> SaveTavernAssetAsync(Park.Native.Bindings.SourceTavernResource asset,
+        string? bookTitle, CancellationToken ct) => Progress.SaveAssetAsync(asset, bookTitle, ct);
+
+    public Task<TavernSessionEditor> StartChatAsync(Park.Native.Bindings.SourceTavernResource asset,
+        uint greeting, CancellationToken ct) =>
+        StartChatAsync((store, privateSession) => asset.StartChat(store, privateSession, greeting), ct);
+
+    public Task<TavernSessionEditor> StartChatAsync(string characterId, CancellationToken ct) =>
+        StartChatAsync((store, privateSession) => store.CreateTavernChat(characterId, privateSession), ct);
+
+    private async Task<TavernSessionEditor> StartChatAsync(
+        Func<Park.Native.Bindings.ProgressStore, bool, Park.Native.Bindings.TavernChat> create, CancellationToken ct)
+    {
+        var settings = AppSettings.Instance;
+        var scope = settings.BeginPlaybackHistory();
+        var chat = await Progress.StartChatAsync(create, !scope.Enabled,
+            commit => settings.CommitPlaybackIfAllowed(scope, commit), ct).ConfigureAwait(false);
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(chat.Document());
+            var id = doc.RootElement.GetProperty("id").GetString() ?? throw new InvalidDataException();
+            return new TavernSessionEditor(id, scope, chat, Progress);
+        }
+        catch { chat.Dispose(); throw; }
+    }
+
+    public async Task<TavernSessionEditor> OpenTavernSessionEditorAsync(string id,CancellationToken ct=default)
+    {
+        var scope=AppSettings.Instance.BeginPlaybackHistory();
+        var temporary=await Progress.OpenTemporaryTavernChatAsync(id,ct).ConfigureAwait(false);
+        try{return new TavernSessionEditor(id,scope,temporary,Progress);}
+        catch{temporary.Dispose();throw;}
+    }
+    public Task<string> ReadTavernSessionAsync(string id,CancellationToken ct=default) => Progress.ReadTavernSessionAsync(id,ct);
+    public Task<byte[]> ExportTavernSessionAsync(string id,CancellationToken ct=default) => Progress.ExportTavernSessionAsync(id,ct);
+    internal static async Task<byte[]> ReadTavernFileAsync(Stream input,int limit,CancellationToken ct)
+    {
+        if (!input.CanSeek || input.Length<=0 || input.Length>limit) throw new InvalidDataException();
+        var bytes=new byte[(int)input.Length];
+        await input.ReadExactlyAsync(bytes,ct).ConfigureAwait(false);
+        if(input.ReadByte()!=-1)throw new InvalidDataException();
+        return bytes;
+    }
+    public async Task<RecordingRow[]> RecordingsAsync(CancellationToken ct=default)=>
+        RecordingRow.Parse(await Progress.LiveRecordingsAsync(ct).ConfigureAwait(false));
+    public async Task RemoveRecordingAsync(RecordingRow selection,CancellationToken ct=default){
+        if(!selection.CanDelete||!await Progress.DeleteRecordingAsync(selection.Id,raw=>selection.Matches(RecordingRow.Parse(raw)),ct).ConfigureAwait(false))throw new InvalidOperationException("recording_changed");
+    }
+    public Task<string> DictionaryInventoryAsync(CancellationToken ct) => Progress.DictionaryInventoryAsync(ct);
+    public Task<byte[]?> DictionaryAsync(string source, string locale, CancellationToken ct) => Progress.DictionaryAsync(source, locale, ct);
+    public Task InstallDictionaryAsync(string source, string locale, byte[] bytes, CancellationToken ct) =>
+        Progress.InstallDictionaryAsync(source, locale, bytes, ct);
+    public Task RemoveDictionaryAsync(string source, string locale, CancellationToken ct) => Progress.RemoveDictionaryAsync(source, locale, ct);
+    public Task<string> SaveSubscriptionAsync(string source, string dimension, string target, string label, CancellationToken ct) =>
+        Progress.SaveSubscriptionAsync(source, dimension, target, label, ct);
+    public Task<bool> CheckSubscriptionAsync(string id, long hours, bool force, Park.Native.Bindings.SubscriptionReader reader, CancellationToken ct) =>
+        Progress.CheckSubscriptionAsync(id, hours, force, reader, ct);
+    public Task<string> SubscriptionUpdatesAsync(CancellationToken ct) => Progress.SubscriptionUpdatesAsync(ct);
+    public async Task<string[]> KeywordsAsync(string[] scope,Park.Native.Bindings.KeywordHistoryEdit edit,
+        AppSettings.PlaybackHistoryScope privacy,CancellationToken ct=default)
+    {
+        var settings=AppSettings.Instance;
+        if(!settings.MaySavePlayback(privacy))return [];
+        string[]? result=null;
+        if(edit is Park.Native.Bindings.KeywordHistoryEdit.Read)
+            result=await Progress.KeywordsAsync(scope,edit,ct).ConfigureAwait(false);
+        else
+            // Core edits settings.json atomically; serialize this with the Windows preference writer
+            // and reload it before any later flush can put the old buckets back.
+            await settings.RestoreAsync(async ()=>{
+                if(settings.MaySavePlayback(privacy))
+                    result=await Progress.KeywordsAsync(scope,edit,ct,commit=>settings.CommitPlaybackIfAllowed(privacy,commit)).ConfigureAwait(false);
+            },ct).ConfigureAwait(false);
+        return settings.MaySavePlayback(privacy)?result??[]:[];
+    }
+    public Task<string> SubscriptionTargetsAsync(CancellationToken ct) => Progress.SubscriptionTargetsAsync(ct);
+    public Task<string> SubscriptionEventsAsync(long? time, string key, CancellationToken ct) => Progress.SubscriptionEventsAsync(time,key,ct);
+    public Task ReadAllSubscriptionEventsAsync(CancellationToken ct) => Progress.ReadAllEventsAsync(ct);
+    public Task MarkChaptersReadAsync(string source, string work, IEnumerable<Park.Core.Models.ChapterInfo> chapters, bool read, CancellationToken ct = default) =>
+        Progress.MarkChaptersReadAsync(source, work, chapters.Select(ch => new Park.Native.Bindings.OfflineChapter(ch.Id, ch.Title)).ToArray(), read, ct);
+    public Task RemoveSubscriptionEventsAsync(string? key, CancellationToken ct) => Progress.RemoveEventsAsync(key,ct);
+    public Task<string?> SubscriptionPostTargetAsync(string key, string source, CancellationToken ct) =>
+        Progress.SubscriptionPostTargetAsync(key, source, ct);
+    public Task<string> DueSubscriptionsAsync(CancellationToken ct) => Progress.DueSubscriptionsAsync(ct);
+    public Task<bool> EditSubscriptionAsync(string id, string source, string dimension, string target, string label, CancellationToken ct) =>
+        Progress.EditSubscriptionAsync(id, source, dimension, target, label, ct);
+    public Task SetSubscriptionOptionAsync(string id,bool? check,bool? notify,CancellationToken ct) =>
+        Progress.SetSubscriptionOptionAsync(id,check,notify,ct);
+    public Task RemoveSubscriptionAsync(string id, CancellationToken ct) => Progress.RemoveSubscriptionAsync(id,ct);
+    public Task ReadSubscriptionEventAsync(string id, CancellationToken ct) => Progress.ReadEventAsync(id,ct);
+    public Task<ulong> StorageCacheBytesAsync(string directory, bool home, CancellationToken ct = default) =>
+        Progress.StorageCacheBytesAsync(directory, home, ct);
+
+    public Task ClearStorageCacheAsync(string directory, bool home, CancellationToken ct = default) =>
+        Progress.ClearStorageCacheAsync(directory, home, ct);
+    private readonly string _path;
 
     private readonly string _connectionString;
     private SqliteConnection? _connection;
@@ -17,14 +142,14 @@ public sealed class ParkDatabase : IAsyncDisposable, IDisposable
 
     public ParkDatabase(string? dbFilePath = null)
     {
-        var path = dbFilePath ?? AppPaths.DatabaseFile;
+        var path = _path = Path.GetFullPath(dbFilePath ?? AppPaths.DatabaseFile);
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = path,
-            Mode = SqliteOpenMode.ReadWriteCreate,
+            Mode = SqliteOpenMode.ReadWrite,
             Cache = SqliteCacheMode.Shared,
             Pooling = true,
         }.ToString();
@@ -32,61 +157,50 @@ public sealed class ParkDatabase : IAsyncDisposable, IDisposable
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        _connection = new SqliteConnection(_connectionString);
-        await _connection.OpenAsync(ct).ConfigureAwait(false);
-
-        await ExecuteNonQueryAsync(_connection, "PRAGMA journal_mode = WAL;", ct).ConfigureAwait(false);
-        await ExecuteNonQueryAsync(_connection, "PRAGMA synchronous = NORMAL;", ct).ConfigureAwait(false);
-        await ExecuteNonQueryAsync(_connection, "PRAGMA foreign_keys = ON;", ct).ConfigureAwait(false);
-        await ExecuteNonQueryAsync(_connection, "PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
-
-        var version = Convert.ToInt32(await ExecuteScalarAsync(_connection, "PRAGMA user_version;", ct).ConfigureAwait(false) ?? 0);
-        if (version > CurrentSchemaVersion)
-        {
-            await _connection.CloseAsync().ConfigureAwait(false);
-            throw new InvalidOperationException($"Database schema v{version} is newer than supported v{CurrentSchemaVersion}.");
-        }
-
-        if (version < CurrentSchemaVersion)
-        {
-            await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-            await CreateOrMigrateTablesAsync(_connection, tx, ct).ConfigureAwait(false);
-            await ExecuteNonQueryAsync(_connection, $"PRAGMA user_version = {CurrentSchemaVersion};", ct, tx).ConfigureAwait(false);
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-        }
-        else
-        {
-            // Ensure idempotent table presence even on existing v7 DBs created by Drift
-            await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-            await CreateOrMigrateTablesAsync(_connection, tx, ct).ConfigureAwait(false);
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-        }
-    }
-
-    public async Task<T> ReadAsync<T>(Func<SqliteConnection, Task<T>> reader, CancellationToken ct = default)
-    {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
-        return await reader(conn).ConfigureAwait(false);
-    }
-
-    public async Task<T> WriteTransactionAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> writer, CancellationToken ct = default)
-    {
-        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        Progress = await Task.Run(() => new WindowProgress(_path), ct).ConfigureAwait(false);
         try
         {
-            var conn = _connection ?? throw new ObjectDisposedException(nameof(ParkDatabase));
-            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-            var result = await writer(conn, tx).ConfigureAwait(false);
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-            return result;
+            _connection = new SqliteConnection(_connectionString);
+            await _connection.OpenAsync(ct).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(_connection, "PRAGMA foreign_keys = ON;", ct).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(_connection, "PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
         }
-        finally
+        catch
         {
-            _writeGate.Release();
+            if (_connection is not null) await _connection.DisposeAsync().ConfigureAwait(false);
+            _connection = null;
+            await Progress.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
+
+    public Task<T> ReadAsync<T>(Func<SqliteConnection, Task<T>> reader, CancellationToken ct = default) =>
+        Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await ExecuteNonQueryAsync(conn, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;", ct).ConfigureAwait(false);
+            return await reader(conn).ConfigureAwait(false);
+        }, ct);
+
+    public Task<T> WriteTransactionAsync<T>(Func<SqliteConnection, SqliteTransaction, Task<T>> writer, CancellationToken ct = default) =>
+        Task.Run(async () =>
+        {
+            await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var conn = _connection ?? throw new ObjectDisposedException(nameof(ParkDatabase));
+                await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+                var result = await writer(conn, tx).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return result;
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }, ct);
 
     public Task WriteTransactionAsync(Func<SqliteConnection, SqliteTransaction, Task> writer, CancellationToken ct = default) =>
         WriteTransactionAsync(async (conn, tx) =>
@@ -94,178 +208,6 @@ public sealed class ParkDatabase : IAsyncDisposable, IDisposable
             await writer(conn, tx).ConfigureAwait(false);
             return true;
         }, ct);
-
-    private static async Task CreateOrMigrateTablesAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken ct)
-    {
-        string[] statements =
-        [
-            """
-            CREATE TABLE IF NOT EXISTS works (
-                source TEXT NOT NULL,
-                id TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                cover TEXT NOT NULL DEFAULT '',
-                json TEXT NOT NULL DEFAULT '{}',
-                favorite INTEGER NOT NULL DEFAULT 0,
-                favorited_at INTEGER NULL,
-                last_update_check INTEGER NULL,
-                reader_mode INTEGER NULL,
-                one_shot INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (source, id)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS categories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                sort INTEGER NOT NULL DEFAULT 0
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS work_categories (
-                source TEXT NOT NULL,
-                work_id TEXT NOT NULL,
-                category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
-                PRIMARY KEY (source, work_id, category_id)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS chapters (
-                source TEXT NOT NULL,
-                work_id TEXT NOT NULL,
-                chapter_id TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                sort INTEGER NOT NULL DEFAULT 0,
-                "read" INTEGER NOT NULL DEFAULT 0,
-                last_page INTEGER NOT NULL DEFAULT 0,
-                page_count INTEGER NOT NULL DEFAULT 0,
-                date_fetch INTEGER NOT NULL DEFAULT 0,
-                date_read INTEGER NULL,
-                progress_updated_at INTEGER NULL,
-                position INTEGER NOT NULL DEFAULT 0,
-                duration INTEGER NOT NULL DEFAULT 0,
-                position_updated_at INTEGER NULL,
-                PRIMARY KEY (source, work_id, chapter_id)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS history (
-                source TEXT NOT NULL,
-                work_id TEXT NOT NULL,
-                time INTEGER NOT NULL,
-                chapter_id TEXT NULL,
-                chapter_title TEXT NULL,
-                page INTEGER NOT NULL DEFAULT 0,
-                page_count INTEGER NOT NULL DEFAULT 0,
-                position INTEGER NULL,
-                PRIMARY KEY (source, work_id)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS download_tasks (
-                uid TEXT PRIMARY KEY,
-                source TEXT NOT NULL,
-                json TEXT NOT NULL,
-                dir TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS restore_checkpoints (
-                id INTEGER PRIMARY KEY,
-                token TEXT NOT NULL
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS subscriptions (
-                identity TEXT PRIMARY KEY,
-                source TEXT NOT NULL,
-                dimension TEXT NOT NULL,
-                target TEXT NOT NULL,
-                label TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                notify INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL,
-                UNIQUE(source, dimension, target)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS subscription_checks (
-                identity TEXT PRIMARY KEY REFERENCES subscriptions(identity) ON DELETE CASCADE,
-                baseline INTEGER NOT NULL DEFAULT 0,
-                last_success INTEGER NOT NULL DEFAULT 0,
-                next_due INTEGER NOT NULL DEFAULT 0,
-                failures INTEGER NOT NULL DEFAULT 0,
-                error_code TEXT NOT NULL DEFAULT '',
-                progress TEXT NOT NULL DEFAULT '{}',
-                context_hash TEXT NOT NULL DEFAULT '',
-                seen_count INTEGER NOT NULL DEFAULT 0,
-                lease_owner TEXT NOT NULL DEFAULT '',
-                lease_until INTEGER NOT NULL DEFAULT 0
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS subscription_seen (
-                identity TEXT NOT NULL REFERENCES subscriptions(identity) ON DELETE CASCADE,
-                content_id TEXT NOT NULL,
-                PRIMARY KEY(identity, content_id)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS subscription_events (
-                event_key TEXT PRIMARY KEY,
-                source TEXT NOT NULL,
-                content_id TEXT NOT NULL,
-                identity TEXT NOT NULL,
-                title TEXT NOT NULL,
-                route TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                unread INTEGER NOT NULL DEFAULT 1,
-                notify INTEGER NOT NULL DEFAULT 1,
-                notification_id INTEGER NOT NULL,
-                delivered INTEGER NOT NULL DEFAULT 0,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                next_attempt INTEGER NOT NULL DEFAULT 0
-            );
-            """,
-            "CREATE INDEX IF NOT EXISTS idx_subscription_events_pending ON subscription_events(delivered, next_attempt);",
-            """
-            CREATE TABLE IF NOT EXISTS subscription_event_targets (
-                event_key TEXT NOT NULL REFERENCES subscription_events(event_key) ON DELETE CASCADE,
-                identity TEXT NOT NULL REFERENCES subscriptions(identity) ON DELETE CASCADE,
-                PRIMARY KEY(event_key, identity)
-            );
-            """,
-            "CREATE TABLE IF NOT EXISTS subscription_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
-            """
-            CREATE TABLE IF NOT EXISTS tavern_resources (
-                uid TEXT PRIMARY KEY,
-                item_json TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                format TEXT NOT NULL,
-                card_json TEXT NOT NULL,
-                original BLOB NOT NULL,
-                saved_at INTEGER NOT NULL
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS tavern_sessions (
-                id TEXT PRIMARY KEY,
-                resource_uid TEXT NOT NULL REFERENCES tavern_resources(uid) ON DELETE RESTRICT,
-                data_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            """,
-            "CREATE INDEX IF NOT EXISTS idx_tavern_sessions_updated ON tavern_sessions(updated_at);",
-            "CREATE INDEX IF NOT EXISTS idx_works_favorite ON works (favorite);",
-            "CREATE INDEX IF NOT EXISTS idx_chapters_fetch ON chapters (date_fetch);",
-        ];
-
-        foreach (var sql in statements)
-        {
-            await ExecuteNonQueryAsync(conn, sql, ct, tx).ConfigureAwait(false);
-        }
-    }
 
     internal static async Task<int> ExecuteNonQueryAsync(SqliteConnection conn, string sql, CancellationToken ct, SqliteTransaction? tx = null)
     {
@@ -294,6 +236,7 @@ public sealed class ParkDatabase : IAsyncDisposable, IDisposable
                 await _connection.DisposeAsync().ConfigureAwait(false);
                 _connection = null;
             }
+            if (Progress is not null) await Progress.DisposeAsync().ConfigureAwait(false);
             SqliteConnection.ClearAllPools();
         }
         finally

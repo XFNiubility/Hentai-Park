@@ -1,8 +1,8 @@
-> 路径约定：本文 `apps/`、`packages/`、`scripts/` 相对 `clients/web`；共享插件协议为 [SOURCE_API](../SOURCE_API.md)。历史测试路径属于原 Web 工作区，仅作证据引用，当前验证见 [ACCEPTANCE](ACCEPTANCE.md)。
-
 # Web API
 
-> 状态：目标契约已冻结。本文列出的接口包含设计契约；当前实现以 `clients/web/apps/api/src` 路由为准，验证范围见[验收边界](ACCEPTANCE.md)。未实现接口不得由前端自行伪造或绕过 API。
+文中的 `apps/`、`packages/`、`scripts/` 均相对于 `clients/web/`。参见[插件协议](../SOURCE_API.md)和[验证方法](ACCEPTANCE.md)。
+
+> 本文描述 Web API 的目标和约束。实现入口见[服务端路由](../../clients/web/apps/api/src/index.ts)，涉及平台兼容性的结论按[验证方法](ACCEPTANCE.md)复核。
 
 所有响应包含 `x-request-id` 响应头。错误统一为 `{ error: { code, messageKey, retryable, requestId, operation, causeCategory, details? } }`。业务路由统一使用 `/api/v1`，只有健康检查保留顶层 `/health`。
 
@@ -13,15 +13,19 @@
 | GET | `/health` | API、数据库和 worker 健康状态 |
 | GET | `/api/v1/session` | 当前实例会话和认证状态 |
 | POST | `/api/v1/session/login` | Server 模式建立会话；Local 模式返回已初始化状态 |
+| POST | `/api/v1/session/account` | Server 用 `{currentPassword, username, password}` 设置或修改账号，撤销全部会话 |
+| GET / PUT | `/api/v1/instance/network` | 读取或保存实例网络设置，Server 写入需验证当前密码 |
 | POST | `/api/v1/session/logout` | 撤销当前会话 |
 | POST | `/api/v1/session/lock` | 锁定当前会话（返回 `423 APP_LOCKED` 保护业务接口，不销毁会话 Cookie） |
 | POST | `/api/v1/session/unlock` | 使用独立应用锁 PIN 或实例凭据解除锁定 |
-| POST | `/api/v1/session/app-lock-pin` | 配置、更新或清除 scrypt 哈希存储的独立应用锁 PIN |
+| POST | `/api/v1/session/app-lock-pin` | 用 `{pin, currentPin?}` 设置独立应用锁 PIN，更新或清除已有 PIN 时验证当前凭据，返回 `{configured, requestId}` |
 | POST | `/api/v1/session/activity` | 记录当前标签页的实际用户活动，用于应用锁闲置计时 |
 
-单用户实例不携带用户、租户或角色字段。认证使用 HttpOnly、Secure、SameSite Cookie；URL 不包含 Token、Cookie 或私有验证参数。
+单用户实例共用同一书库，不区分租户和角色。认证使用 HttpOnly、SameSite=Strict 会话 Cookie，HTTPS 来源同时设置 Secure；URL 不包含 Token、Cookie 或私有验证参数。
 
-`GET /session` 返回 `{sessionId, mode, authenticated, csrfToken?, requestId}`，其中 `sessionId` 是不可用于认证的公开会话标识，实际会话凭据只在 HttpOnly Cookie 中。Server 登录提交 `{token}` 并使用实例的 `AUTH_TOKEN` 验证，成功后轮换会话和 CSRF；业务写请求携带 `Origin`、会话 Cookie 和 `x-csrf-token`。Local 模式限回环 Host，可自动建立会话；启用应用锁后须用实例凭据解锁。退出、会话过期或应用锁闲置超时会撤销该会话的媒体授权并关闭其事件流。Local 默认 HTTP 仅用于可信回环环境；Server 必须使用配置的 HTTPS 来源。
+实例网络设置包含 `{version, proxy, hasProxyAuth, allowLocalProxy, doh, fakeIp, allowLoopback, lanOrigins}`。写入提交当前版本和完整配置，版本冲突返回 409。Server 额外提交 `currentPassword`，未设账号时填初始凭据。代理凭据不回显，原地址可用 `clearProxyAuth: true` 移除凭据。实例网络和账号不参与普通偏好读写或备份导入导出。
+
+`GET /session` 返回 `{sessionId, mode, authenticated, locked, hasPin, hasInstanceCredential, hasAccount, username?, csrfToken?, requestId}`，其中 `sessionId` 是不可用于认证的公开会话标识，实际会话凭据只在 HttpOnly Cookie 中。Server 未设置账号时提交 `{token}` 验证初始 `AUTH_TOKEN`。设置账号后只接受 `{username, token}`，其中 `token` 填写密码。仅已登录且未锁定的会话返回用户名。登录成功后轮换会话和 CSRF，业务写请求携带 `Origin`、会话 Cookie 和 `x-csrf-token`。Local 模式限回环 Host，可自动建立会话；启用应用锁后可用已配置的独立 PIN 或实例凭据解锁。退出、会话过期或应用锁闲置超时会撤销该会话的媒体授权并关闭其事件流。Local 默认 HTTP 仅用于可信回环环境；Server 按[部署说明](../../clients/web/DEPLOYMENT.md)支持私网 HTTP 直连，也可用 `WEB_ALLOWED_ORIGIN` 指定一个或多个逗号分隔的浏览器来源。多来源使用不同主机名，按原始 Host 和端口选择入口，写请求 Origin 必须匹配该入口，登录会话按来源隔离。HTTP 直连额外检查 Host 和连接方地址（内部健康检查除外），不信任转发头。
 
 ## 2. 发现、搜索和作品
 
@@ -30,10 +34,12 @@
 | GET | `/api/v1/discovery` | 全局、域或站点的真实推荐货架；支持 `source`、`category`、`categories`、`limit` |
 | GET | `/api/v1/sources` | 站点列表和健康状态 |
 | GET | `/api/v1/sources/:key` | 站点 manifest 摘要、能力和目录状态 |
-| POST | `/api/v1/sources/:key/enable` | 启用或停用站点，body `{enabled}` |
+| POST | `/api/v1/sources/:key/enable` | 启用或停用站点，提交 `{enabled, requestKey}` |
+| DELETE | `/api/v1/sources/:key` | 卸载第三方站点，Web 提交 `{expectedSha256, requestKey}`。已装摘要不匹配或带摘要请求删除内置站点时返回 409。内置站点在界面走停用操作 |
 | POST | `/api/v1/sources/:key/update` | 安装、更新或回滚站点；操作由服务端任务化 |
 | POST | `/api/v1/sources/:key/login` | 启动站点登录流程，不返回 Cookie |
-| POST | `/api/v1/sources/:key/verify` | 启动或完成站点验证流程 |
+| POST | `/api/v1/sources/:key/verify` | 执行站点声明的访问确认 |
+| POST | `/api/v1/sources/:key/verify-browser` | 以可选的 `verificationId` 打开受控人工验证窗口，返回 `loginId`、`frameUrl` 和到期时间 |
 | POST | `/api/v1/sources/:key/filter-options` | 查询 manifest 声明的动态目录/搜索筛选候选，不修改业务状态 |
 | GET | `/api/v1/sources/:key/rankings/:board/options` | 获取榜单的实际静态/动态选项 |
 | GET | `/api/v1/rankings` | 真实榜单分页，区分作品、人物和卖家；genre 为作品筛选 |
@@ -41,6 +47,7 @@
 | POST | `/api/v1/reverse-search` | 图片反搜；上传内容只存在当前请求/会话 |
 | GET | `/api/v1/works` | 作品列表、筛选、排序和游标分页 |
 | GET | `/api/v1/works/:source/:workId` | 作品详情和能力快照 |
+| GET | `/api/v1/works/:source/:workId/cover` | 按库内作品身份为当前会话取得封面授权，拒绝被屏蔽的作品，不接受客户端提供的图片地址 |
 | GET | `/api/v1/works/:source/:workId/chapters` | 章节列表和阅读状态 |
 | POST | `/api/v1/works/:source/:workId/chapters/read-state` | 事务标记真实章节已读/未读；版本校验和幂等 |
 | GET | `/api/v1/reader/:source/:workId/:chapterId` | 阅读器内容和页/媒体授权元数据 |
@@ -49,7 +56,9 @@
 
 发现货架保留来源顺序，包含 `sourceName`、`category`、`layout`、`feedKey`，真实分区另有 `sectionIndex`。`hasNext` 是上游 feed 的分页事实，不代表分区可独立分页。全局/域使用 `limit` 预览，并返回 `itemCount`、`previewTruncated`；指定 `source` 时真实分区完整返回，普通 feed 仍通过 `/works?source=...&feed=...` 进入分页列表。无上游分区链接时不制造 link。`category` 在调用插件前过滤，`source` 与 `category` 同时提供时取交集。
 
-站点列表/详情的 `candidate` 为可信索引候选 `{manifest,version,sha256,permissions:{added,removed}}`，当前 `manifest`/`version` 仍表示已安装版本。页面在安装/更新前展示当前到目标版本、SHA、权限变化与风险，确认后提交。更新 body 可携带 `expectedSha256`、`expectedVersion`、`expectedCurrentVersion`（未安装为 null）作为并发前置条件；候选或当前版本变化返回 `CONFLICT`，不执行安装。包 SHA、真实 manifest 与原子事务校验继续由宿主执行。
+列表、发现、榜单和搜索在单个站点的响应中隔离格式错误的条目，整批无有效条目时返回 `PARSE`。只有标题的换行和制表符转为空格，正文和描述保持原文。普通详情可带同站、同编号、同插件版本的库内公开预览。列表、榜单和搜索的随机游标已失效时，服务端返回 `400 BAD_REQUEST` 并附 `details.reason = CURSOR_EXPIRED`，客户端从第一页恢复。已有游标与请求参数不匹配时仍返回普通参数错误。
+
+站点列表/详情的 `bundledUpdate` 表示无独立安装来源的已安装包可升级至更高版本。站点列表/详情的 `candidate` 为可信索引候选 `{manifest,version,sha256,permissions:{added,removed}}`，当前 `manifest`/`version` 仍表示已安装版本。页面在安装/更新前展示当前到目标版本、SHA、权限变化与风险，确认后提交。更新 body 可携带 `expectedSha256`、`expectedVersion`、`expectedCurrentSha256`、`expectedCurrentVersion`（未安装为 null）作为并发前置条件；候选或当前版本变化返回 `CONFLICT`，不执行安装。包 SHA、真实 manifest 与原子事务校验继续由宿主执行。
 
 `filter-options` body 为 `{scope:'feed'|'search',feed?,filter,keyword?,values?}`；`values` 只含该动态项声明的直接父条件。缺失父条件、未声明项、越界字段或非法输入不能调用任意插件方法。返回 `{items:[{value:string|number,label,color?}],requestId}`，最多 500 个不重名候选；失败保留稳定错误，不静默截断。缓存按源版本、scope、feed/关键词、筛选项及父条件区分，最多保留两分钟；只读查询不发送业务变更事件。控件取消过时请求，上级变化清除下级，支持加载失败重试，数字值保持数字。
 
@@ -75,7 +84,9 @@
 
 插件当次 `videos().headers` 中经 manifest `media.requestHeaders` 声明的 `playback-origin` 专用头，绑定该次返回节点的独立内存 `mediaContext`。该内部上下文不下发网页、不写数据库、checkpoint、备份或普通日志，也不以来源加 URL 的全局槽位共享凭据。API 的授权闭包和 worker 持有各自上下文，HLS 主/子清单、分片、MAP 与密钥仅在与初始媒体相同 origin 时继承专用头，跨 origin 不传；新播放或刷新返回新上下文，不能覆盖并发播放的凭据。未声明头被过滤，未声明域仍然拒绝，即使 URL 出现在插件结果中也不扩大域权限；停用来源、释放宿主或上下文过期后撤销该授权。无专用头的字符串图片页不需要额外上下文授权，仍受相同域名和公网边界约束。
 
-图片统一在宿主校验格式与 20 MiB 上限；声明 `imageDecrypt` 时先识别明文，否则按 UTF-8 密钥执行 AES-CBC 和严格 PKCS7 解密。解密失败不能作为有效图片返回。原生视频、音声和 HLS 使用媒体代理；只声明 `webVideo` 的站点使用独立受限网页播放器，不伪装原生媒体或下载能力。`reader` 在该分支返回 `webPlayer:{playerId,frameUrl,audioUrl,controlUrl,statusUrl,expiresAt}`，地址全部是当前实例下不透明播放器资源，不下发原站脚本或远程控制对象。
+图片另支持 `aes-cbc-file` 与 `aes-ecb`，密钥、填充及格式校验详见[插件协议](../SOURCE_API.md)。
+
+图片统一在宿主校验格式与 20 MiB 上限；声明 `imageDecrypt` 时先识别明文，否则按声明执行固定 UTF-8 密钥 AES-CBC（严格 PKCS7）、循环 XOR（`type: 'xor'`：省略 `bytes` 时对 Base64 文本整段循环异或，出现 `bytes` 时对原始二进制前 N 字节循环异或；`bytes` 出现时包括 `null` 必须是 1–20971520 的整数，否则视为无效配置），或 `base:<key>:<mime>:<urlsafe-base64-ct>` 文本信封解密（`type: 'base-envelope'`，SHA-256 派生 AES-256-ECB/PKCS7 密钥）。解密失败不能作为有效图片返回。原生视频、音声和 HLS 使用媒体代理；媒体代理仅对 HLS 清单授权的 `.ts` 分片兼容已确认的 CDN 误报类型 `text/vnd.trolltech.linguist`（归一化为二进制），其余未知类型与 HTML 错误页继续拦截；只声明 `webVideo` 的站点使用独立受限网页播放器，不伪装原生媒体或下载能力。`reader` 在该分支返回 `webPlayer:{playerId,frameUrl,audioUrl,controlUrl,statusUrl,expiresAt}`，地址全部是当前实例下不透明播放器资源，不下发原站脚本或远程控制对象。
 
 受限播放器使用 `/api/v1/web-player/:id/status`、`/frames`、`/audio` 和 POST `/control`。控制 action 仅为 `play | pause | seek | rate | click | key | close`，请求携带 requestKey 并检查会话身份。导航与 frame 域须是 manifest 已声明集合的子集；空闲过期、源停用/版本变化、会话撤销、关闭或连接中断释放浏览器资源。普通 worker 导航测试仍不能单独作为这条实际播放、音轨、交互与释放路径的验收证据；真实站点挑战与凭据条件须另行说明。
 
@@ -90,7 +101,9 @@
 | POST | `/api/v1/library/migrate` | 跨站迁移收藏、分类、章节进度、历史和小说笔记；未匹配进度时保留原收藏 |
 | GET | `/api/v1/maintenance/storage` | 服务端数据库、已完成下载和自动备份占用统计 |
 | POST | `/api/v1/maintenance/delete-read-downloads` | 将已读章节的服务端下载加入删除队列 |
+| POST | `/api/v1/works/:source/:workId/chapters/read-state` | 提交 `{chapters, readState, requestKey}`。每批 1–200 个不重复的 `{chapterId, version}`，目标状态为 `read` 或 `unread`。无痕或章节版本冲突返回 409 |
 | GET | `/api/v1/history` | 历史和继续阅读列表 |
+| DELETE | `/api/v1/history` | 携带 `requestKey`，可按 `scopeKeys` 删除所选记录，或用 `scope: {source?, categories?}` 清空指定范围 |
 | PATCH | `/api/v1/history/:source/:workId/:chapterId` | 写入漫画页码、视频/音声时间点和有效进度 |
 | POST | `/api/v1/history` | 写入作品级历史；`chapterId` 可为空，仍须提供 `requestKey` |
 
@@ -102,19 +115,31 @@
 
 页码以零为起点。进度写入携带章节 `version`；过时版本返回 `CONFLICT`，客户端重读服务端版本后再提交。`history.scope_key` 是 `JSON.stringify([source, workId, chapterId ?? null])`，作品级历史与名为 `__work__` 的真实章节互不冲突。无痕模式不写入历史和进度。
 
+范围清理取站点和内容分区的交集。省略其中一个条件表示该维度不限，空分区数组匹配零条。清空所有历史需显式发送 `all: true`。清理历史保留章节进度、收藏和下载。
+
+Web 确认删除时带上用户看到的历史快照。服务端在同一写事务中校验，任一项变化均返回 409 并回滚，重新读取后再确认。未提供快照字段的旧客户端继续沿用原有校验。
+
+- 删除所选记录时，`scopeKeys` 包含 1–1,000 个键。`expectedTimes` 按相同顺序给出每条记录的 `updatedAt`。
+- 按范围清空时，`expectedCount` 和 `expectedLatest` 分别为整个范围的记录数和最新更新时间。将所有 `[scopeKey, updatedAt]` 按键的 JavaScript 字符串顺序升序排列，使用 `JSON.stringify` 序列化数组。`expectedDigest` 是该字符串的 UTF-8 字节的 SHA-256 小写十六进制值。浏览器缺少 Web Crypto 时改传原序列化字符串 `expectedEntries`。
+
 ## 5. 下载任务
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/downloads` | 任务列表、进度、错误和分页 |
-| POST | `/api/v1/downloads` | 创建任务；body `{source, workId, chapterId, variant?, requestKey}` |
-| POST | `/api/v1/downloads/:id/pause` | 暂停可暂停任务 |
+| GET | `/api/v1/downloads` | 任务列表、进度、错误和分页。作品卡片可带会话授权的封面；章节的 `lastReadAt`、`chapterSort` 用于在可读下载中定位续读入口。 |
+| GET | `/api/v1/downloads/lines` | 创建前按查询参数 `source`、`workId` 和 `chapterId` 读取视频线路，返回 `{items, requestId}`。每条为 `{key, label, format?, quality?}` |
+| POST | `/api/v1/downloads` | 创建任务，提交 `{source, workId, chapterId, variant?, lineKey?, requestKey}` |
+| GET | `/api/v1/downloads/:id/lines` | 读取暂停或失败的视频任务可用线路、当前选择和版本 |
+| POST | `/api/v1/downloads/:id/line` | 提交 `{key, version, requestKey}` 更新可编辑任务的线路并重新排队 |
+| POST | `/api/v1/downloads/:id/pause` | 暂停等待中或下载中的任务 |
 | POST | `/api/v1/downloads/:id/resume` | 恢复暂停任务 |
 | POST | `/api/v1/downloads/:id/retry` | 对可重试失败创建新的请求尝试 |
 | POST | `/api/v1/downloads/:id/cancel` | 进入 `cancelling` 并最终变为 `cancelled` |
 | DELETE | `/api/v1/downloads/:id` | 创建删除意图并删除任务/文件 |
 
 下载资源身份是 `source + workId + chapterId + variant`，请求级 `requestKey` 只用于 `operation + requestKey` 幂等，不作为资源或 taskId。variant 必须是稳定业务标识，禁止 URL、控制字符和 URI scheme。
+
+分集视频下载可省略 `lineKey` 让服务端自动选择。显式线路使用该集候选的 64 位小写十六进制键，限 `original` 变体。直播、帖子内媒体和非视频章节不能使用此接口选线。新任务入队前复核线路，失效返回 409。同一资源已有任务时，省略线路或指定相同线路会复用任务，显式改为另一条线路返回 409 并保留原计划。
 
 规范资源键由领域函数生成：收藏为 `collection:` 加作品 JSON tuple，订阅为 `subscription:` 加来源、维度、目标 JSON tuple，下载为 `download:` 加来源、作品、章节、变体 JSON tuple。新建下载的 taskId 使用规范下载键；已有持久化 taskId 保持稳定，按资源 tuple 去重。下载控制请求在 path 中编码整个 taskId，不能按冒号拆分身份。
 
@@ -144,7 +169,8 @@ SSE 帧的 `id` 是全局 `sequence`，`event` 是事件类型，`data` 包含�
 | --- | --- | --- |
 | GET | `/api/v1/settings` | 外观、语言、网络、过滤、下载、通知和隐私设置 |
 | PATCH | `/api/v1/settings` | 版本校验的设置写入；冲突返回 `CONFLICT` |
-| POST | `/api/v1/backup/export` | 按用户选择导出数据库、站点设置和下载元数据 |
+| POST | `/api/v1/backup/export` | 兼容旧版 JSON 导出，拒绝敏感分区 |
+| POST | `/api/v1/backup/export-file` | 请求体提供 include、format（json 或 parkbak）、password。仅不含凭据时可省略密码并显式设置 plaintext 为 true。返回二进制文件 |
 | POST | `/api/v1/backup/import/preview` | 只读预览真实合并结果及分区冲突计数 |
 | POST | `/api/v1/backup/import` | 校验 manifest 后事务合并，失败保留当前数据 |
 | GET | `/api/v1/diagnostics` | API、数据库、worker、插件宿主和站点诊断 |
@@ -213,31 +239,40 @@ legacy参数仅在source-runtime单一适配器转换：metadataDetail接收(id,
 - 图片及media.scope=session在服务端实际输出上建立公网授权，旧静态media.domains继续限制非session媒体。所有会话/CSRF、DNS/IP钉扎、逐跳、大小、TTL、取消/撤销保持；前端不能传递scope、URL或域名来扩大权限。HLS格式按真实插件format与已授权清单继承，兼容合法text/plain及无后缀子清单，非EXTM3U文本拒绝。
 
 
-## 本轮基线修复接口
+## 搜索、站点设置与书库操作
 
 - 搜索增加 keywords（最多8项）、sources、mediaKind、category；多关键词共享去重并分别保存每来源游标。GET /sources/:source/suggestions、POST /search/resolve、POST /sources/:source/random 分别用于建议、明确解析和随机作品。
+- 公开搜索、列表和详情遇到可处理的验证时，错误或搜索结果的单站状态携带 `details.verificationId`。混合搜索或单站多关键词全部失败时仍按首个错误返回 HTTP 状态，验证入口位于 `error.details.sources` 对应项中。验证标识仅在内存中保留，绑定当前实例会话、站点、插件版本和失败地址，最长有效 15 分钟。客户端不能提交目标 URL。标识失效返回 `409 VERIFICATION_EXPIRED`，需重新读取。站点管理可不带标识打开首页。
+- 搜索验证成功后，以失败项的站点为 `source`、`details.retryCursor` 为 `cursor`，保留原关键词列表、站点选择、筛选和页大小，向 `POST /search` 请求一次。服务端只读取本次验证对应的关键词和上游页。再次遇到验证时沿用该位置。成功响应只含此次恢复的结果，`page.nextCursor` 供原查询继续分页，包含其他站点与关键词尚未展示的结果。没有可用重读游标时不签发搜索验证标识。
+- 验证窗口打开后最长可操作 15 分钟。搜索专用重读游标、触发验证的站点列表和音声目录游标从出现验证起保留 30 分钟，以覆盖等待和操作时间。普通分页游标的有效期不变。
+- 人工验证复用 `/source-logins/:id` 的 `frame`、`status`、`control`、`complete` 和 DELETE。`status` 只返回原站来源，`verificationState` 可为 `loading`、`challenge`、`pending`、`ready`、`blocked`、`denied`、`limited`、`login` 或 `failed`。`readyToComplete` 是当前观察结果，提交时仍须重新检查。前端按顺序发送 `down`、`move`、`up` 和画面坐标 `x`、`y`，兼容原有的 `click` 和 `drag`。
+- 完成时检查主文档、站点声明的就绪条件和 Cookie，成功返回 `verification: "completed"`，发送 `account.updated` 事件并标明 `operation: "sources.verify-browser"`。原读取由发起页面恢复一次。重读再次遇到验证时，新的验证入口可带有 `details.verificationRetry: true`。取消不导入会话。
 - GET/PATCH /sources/:key/settings 为实际Host设置，PATCH带settings、version、requestKey。GET /sources/:key/account、POST logout/managed；managed必须confirmed。网页登录使用login-browser及source-logins下的frame/control/complete/DELETE，只导入声明的Cookie和localStorage键。
+- `GET /sources/:source/favorite-folders` 读取原站收藏夹，`GET /sources/:source/favorites` 接收 `folder`、`page` 和 `cursor`，返回原站作品页。需要对应的站点能力和登录会话。
+- `GET /works/:source/:workId/danmaku?episodeId=…` 读取分集的只读时间轴弹幕。仅在用户开启时请求，不用于直播。
 - GET /works/:source/:workId/content、comments、related、thumbnails、magnets、interaction、media-choices/:chapterId、navigation/:chapterId 消费公开详情。原站互动POST必须confirmed，应用收藏保持独立。
+- `GET /works/:source/:workId/navigation/:chapterId?offline=true` 仅查询本地已完成的下载。当前章节须有完成任务，目录及相邻章节返回可用于离线打开的 `taskId`。音声限定在当前目录内的音频和视频，返回 `current`、`previous`、`next`，即使当前曲目不在目录第一页也能续播。翻页时保留 `offline=true` 和服务端返回的 `cursor`。
+- 完整离线小说首次打开时，服务端从本地正文计算 `textLength` 供进度和标注校验。偏移按原文 UTF-16 代码单元计算，段落间计两个换行符。
 - channels下的normalize、targets、saved、posts与独立albums分别提供；posts/:source/:workId不假定普通detail存在。游戏、酒馆与live-chat使用各自受控服务，不把秘密描述符交给浏览器。
 - POST /media/:token/renew按服务器资源身份重新解析并续期，返回token/expiresAt/changed。源写入、锁定和注销撤销旧授权与在途请求；HLS只能读取注册子资源。
 - GET /offline/:taskId及其files/:id仅从已完成本地任务读取，支持HEAD/Range，源停用或断网不重新解析来源。data-transfer支持CBZ导入、CBZ/PDF导出，恢复图像transform后才生成PDF。
 - POST /recordings需source/workId/chapterId、confirmed、durationSeconds(1..3600)、maxBytes(1MiB..2GiB)、requestKey。POST /recordings/:id/stop保留已提交分片并结束；普通直播下载仍拒绝。
-- categories提供名称CRUD/排序/版本；DELETE history按scopeKeys/before/all清理。library/works只读缓存，POST library/check-updates执行真实收藏目录差异检查；recent使用contentUpdatedAt。
+- categories 提供名称 CRUD、排序和版本。DELETE history 按指定记录、时间、站点与分区范围或全部历史清理。library/works 读取缓存。POST library/check-updates 检查收藏目录变化，请求体可传收藏分类 ID `category`，仅检查该分类中的收藏。省略时检查全部收藏。recent 使用 contentUpdatedAt。
 - subscription-events提供带稳定内容身份、关联目标及跳转信息的更新；events/read只接eventIds。目标先normalize，再query/check；基线扫描游标可恢复，账号/设置/插件语义变化重建基线。
-- translate与search/translate仅在启用内容翻译且本次confirmed时向固定翻译服务发送选定文字。tag-packs导入/导出/删除按来源和语言分区，原文与搜索身份不变。
+- `translate` 和 `search/translate` 仅在启用内容翻译且本次 `confirmed` 为真时可用。服务端先复用已保存的同一原文和目标语言的译文，未命中时才请求固定翻译服务。每段成功后持久化，无痕模式不写入。tag-packs导入/导出/删除按来源和语言分区，原文与搜索身份不变。
 
-备份导出响应是纯备份文件，请求跟踪号仅在响应头。源设置从Host读取只读快照；source_settings/source_accounts只保存待导入队列，成功持久恢复后消费。普通源设置不包含密码声明或内部账号标志；账户/Cookie须显式选择。预览与提交均做私有结构校验，提交按当时数据库状态重新计算合并。
+旧版 GET 导出同样拒绝账号、Cookie 和模型密钥分区。备份导出响应是纯备份文件，请求跟踪号仅在响应头。源设置从Host读取只读快照；source_settings/source_accounts只保存待导入队列，成功持久恢复后消费。普通源设置不包含密码声明或内部账号标志；账户/Cookie须显式选择。预览与提交均做私有结构校验，提交按当时数据库状态重新计算合并。
 
 
-## 酒馆与词包收口接口
+## 模型连接与词包管理
 
-`GET/POST /api/v1/tavern/connections`和按ID的DELETE管理独立模型连接；只返回hasKey，不返回明文密钥。HTTPS提供方可使用显式端口；仅Local或部署明确开启时允许精确HTTP回环地址，HTTP连接禁止密钥、认证头和重定向。`worldbook-term-packs`保留原schema2，条目翻译prepare只生成可验证占位文本，由用户显式确认翻译。
+`GET/POST /api/v1/tavern/connections`和按ID的DELETE管理独立模型连接；只返回hasKey，不返回明文密钥。HTTPS提供方可使用显式端口；列表同时返回 `policy`。回环地址由 `allowLoopback` 控制，内网服务按 `lanOrigins` 精确授权。HTTP 禁止密钥和认证头，所有模型请求都禁止重定向。`worldbook-term-packs`保留原schema2，条目翻译prepare只生成可验证占位文本，由用户显式确认翻译。
 
 `GET /api/v1/tag-packs/available`读取固定官方索引；`POST /api/v1/tag-packs/download`只接受来源、语言、确认版本/SHA256及confirmed，不接受下载URL。资源限固定提交官方路径，拒重定向、坏SHA、超限和版本降级，失败保留旧包。
 
-备份默认包含tavernConnections/worldbookTerms，tavernConnectionSecrets必须明确选择；preview执行纯校验和目标加密准备，SQL不变，确认import才在同一事务写入。备份预览/导入专用上限128MiB，普通API上限保持16MiB。
+备份预览校验输入，不修改数据库；确认导入后再提交事务。预览和导入通过 parkbakBase64 传递加密文件和可选的 password 参数，解码后文件上限为 128 MiB，传输时另外预留 Base64 封装空间，普通 API 为 16 MiB。JSON 与 `.parkbak` 导出须遵循同一份[备份分区约定](../DEVELOPMENT.md#数据语义)。选择站点凭据分区仅授权导出站点登录数据。
 
-## 本轮 UX 数据投影与状态补充
+## 发现分区、历史筛选与界面状态
 
 `GET /works?source=...` 保持 `items/page`，按真实上游分区新增 `sections?: {key,title,items}[]`。key 由上游页码与分区原索引组成，仅是分页投影身份，不是原站永久分区 ID；同名分区不合并。真实空分区保留，非空分区全部被跨页去重后不伪造空分区。上游同时返回 sections/items 时分区顺序优先，独立条目去重追加；榜单和普通无分区 feed 不伪造分组。分区与作品均应用原可见性和媒体授权规则。
 
